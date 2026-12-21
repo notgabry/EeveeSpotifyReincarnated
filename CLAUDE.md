@@ -65,11 +65,63 @@ Altri limiti di questa sessione su GitHub: non può eliminare branch remoti (403
   Watch app è ancora presente. Sistemati anche l'upload dell'IPA `-patched` (variabile sbagliata) e
   l'ordine delle icone alternative. Build verificata: entrambe le IPA senza Watch app.
 
-## Da decidere / in corso
+## Piano (handoff): portare Pixie 1.5 su 9.2.10 dentro Eevee
 
-- **Download nativi su Spotify 9.2.10.** Pixie 1.4 qui supporta solo 9.2.0/9.2.2. Il progetto
-  [vitrine](https://github.com/My-Name-Is-Jeff/vitrine) (v1.0.0-beta.24, GPL-3.0) contiene **Pixie 1.5**
-  (`vendor/vitrine-pixie/NativeDownloads/`), che su 9.2.10 si compila "per forma del codice" senza profilo
-  (`tools/build_vitrine_9190.py --generic`); secondo la sua documentazione quella build su 9.2.10 non è
-  ancora stata avviata su un telefono. Il Pixie di vitrine differisce da quello di EeveeSpotify in 111 file
-  ed è legato alle funzioni di vitrine (`SGL`, `SGPixieLyricsBridge`, `AdNetwork.x`, `PixieDownloads.m`).
+**Obiettivo.** Download nativi di Spotify su **9.2.10** restando su EeveeSpotify. Pixie 1.4 qui va solo su
+9.2.0/9.2.2. Pixie **1.5** (in [vitrine](https://github.com/My-Name-Is-Jeff/vitrine) v1.0.0-beta.24, GPL-3.0,
+`vendor/vitrine-pixie/NativeDownloads/`) su 9.2.10 si costruisce "per forma del codice" senza profilo di
+indirizzi (`tools/build_vitrine_9190.py --generic`). Quindi **non serve reverse engineering da zero**: il
+lavoro è leggere il sorgente di vitrine (Python/ObjC leggibile) e adattarlo a Eevee. Le strade scartate:
+costruire con **xtool** (compila solo SwiftPM/Xcode, non Theos né patch Mach-O → la build resta su GitHub
+Actions) e fare un tool **da zero** (rifarebbe tutto il RE già risolto da Pixie).
+
+**Vincoli di questa sessione.** Niente compilazione o test in locale (no Mac/Xcode/iPhone qui). Ogni giro:
+modifica → build su GitHub Actions (~20-40 min) → il proprietario firma e installa (SideStore/Feather/xtool)
+→ prova sul telefono → riporta. Il traguardo (Pixie 1.5 generico su 9.2.10 dentro **Eevee**) non è mai stato
+avviato da nessuno, nemmeno da vitrine su 9.2.10: unico collaudatore è il proprietario, su più giri, senza
+garanzia di riuscita. Sorgente vitrine clonato in `/home/user/my-name-is-jeff/vitrine` (sola lettura, NON in
+questo repo).
+
+**Cosa la build `--generic` applica su 9.2.10** (per forma, senza indirizzi): restriction guard
+(`patch_restriction_guard.py`), argomento della richiesta chiave (`patch_key_request_shape.py`), default di
+Offline access/Backup (`patch_offline_access_default.py`, `patch_offline_backup_default.py`) e testi offline
+(`patch_lyrics_offline_cache.py`). **Restano spenti** su generic: export audio, native trace, diagnostica da
+profilo. A runtime `SAPRuntimeProfileAdmitted` accende Pixie solo se l'UUID dell'eseguibile e i byte della
+patch combaciano; la build scrive `GenericBuild.h` con l'UUID 9.2.10 `822de92a98b6334d9b6b32553faa105b`.
+
+**La differenza grossa — la "colla".** I due Pixie espongono API diverse:
+- Eevee (1.4) chiama: `SAPRewriteOfflineConfig`, `SAPCreateDownloadsSettings`,
+  `SAPUpdateArtistDownloadsExternal`, `SAPFetchDownloadedTrackURIs`, `SAPNativeDownloadCompletionSetActive`,
+  `SAPStartupReport`, `SAPArtistURIForHeader`, `SAPFetchOfflineLyricsMetadata`, `SAPLocalized`. Ponte in
+  `Sources/EeveeSpotifyC/PixieArtistDownloads.m` (+ simboli `EeveePixie*`) e lato Swift
+  `Lyrics/OfflineLyricsDownloader.swift`, `NativeLyricsMetadata.swift`.
+- vitrine (1.5) chiama: `SAPRewriteOfflineAccountAttributes` (+ gestione del 304), `SAPOfflineBackupPatched`,
+  `SAPReadTrackOfflineState`, `SAPDownloadTrackReporting`, `SAPShowArtistDownloads`, `SAPShowBanner`,
+  `SAPOfflineLyrics{Patched,Requested,Removed}`. Testi via `SAPT()`→`SGL`, UI/banner e riscrittura attributi
+  via `tweak/Sources/Shared/Pixie/` e `AdNetwork.x`.
+  Il porto deve riagganciare la colla di Eevee ai simboli 1.5, mantenendo la localizzazione di Eevee
+  (`EeveeLocalizedString`) e il suo stack testi offline (`EeveeOfflineLyricsDownloader`), mappando i nomi delle
+  notifiche. **Punto più rischioso:** la riscrittura degli *account attributes* va agganciata ai network hook
+  di Eevee (`HttpClientURLSessionHooks.x.swift` / `DataLoaderServiceHooks.x.swift`) togliendo
+  `If-None-Match`/`If-Modified-Since` e rigiocando l'ultima risposta sul 304 — se sbagliata Spotify **cancella
+  i download**.
+
+**Tappe (ognuna finisce con una prova sul telefono):**
+1. *Vendoring + build.* Sostituire `NativeDownloads/` 1.4 con l'albero 1.5 di vitrine (111 file diversi + nuovi:
+   `AlbumMetadata.m`, `AVAudioHooks.m`, `EncodedAudio.m`, `SourceGraph.c`, `SupportLog*`, ...), portare
+   `build_vitrine_9190.py --generic` dentro `Scripts/build-injected-ipa.sh` (passo `add_pixie`, al posto di
+   `build_eevee_9192.py`) e nei workflow IPA. Obiettivo: IPA che **compila** con Pixie su 9.2.10 e all'avvio
+   `SAPRuntimeProfileAdmitted` = true (colla ancora minima/stub). Verifica: build verde, report
+   `offline_backup.applied`, l'app si avvia.
+2. *Colla minima.* Un brano: voce "Download" nel menu ⋯ del player via `SAPDownloadTrackReporting` +
+   `SAPReadTrackOfflineState`, e la riscrittura attributi nei network hook di Eevee. Prova: scarichi una
+   canzone, si ascolta offline.
+3. *Il resto.* Download di artisti/album/playlist, pagina "Gestisci download", riga Offline Backup in Libreria,
+   testi offline, dispositivi. Export/diagnostica restano spenti su generic.
+
+**Licenza.** Pixie è GPL-3.0 (Glongq); Eevee è GPL. Compatibili, ma nel vendoring vanno mantenuti
+`LICENSE`, `SOURCE.md` e i file di provenienza di `vitrine-pixie`, con credito a Glongq/vitrine.
+
+**Alternativa più veloce, se il porto si arena:** usare **vitrine così com'è** (fork del proprietario →
+workflow "Build IPA" con "Build in Pixie") per avere i download su 9.2.10 subito, rinunciando all'interfaccia
+e alle funzioni di Eevee.
