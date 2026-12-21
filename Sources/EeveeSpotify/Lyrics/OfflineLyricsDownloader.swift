@@ -273,8 +273,7 @@ final class EeveeOfflineLyricsDownloader: NSObject {
             if let ids { self.statisticsChangedIds.formUnion(ids) }
             self.refreshStatisticsIfNeeded(invalidate: ids == nil)
         })
-        // unstream listens to the same completion events.
-        EeveePixieObserveDownloadCompletion(eeveeWantsSpotifyDownloadCompletions())
+        EeveePixieObserveDownloadCompletion(UserDefaults.offlineLyricsEnabled)
         #if canImport(UIKit)
         observers.append(NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
@@ -984,7 +983,7 @@ final class EeveeOfflineLyricsDownloader: NSObject {
         shared.flushRemovals()
         let wasEnabled = UserDefaults.offlineLyricsEnabled
         UserDefaults.offlineLyricsEnabled = enabled
-        if enabled != wasEnabled { EeveePixieObserveDownloadCompletion(eeveeWantsSpotifyDownloadCompletions()) }
+        if enabled != wasEnabled { EeveePixieObserveDownloadCompletion(enabled) }
         if enabled && !wasEnabled { shared.knownDownloadedIds = nil; shared.persistKnownLibrary() }
         if !enabled { shared.cancelPending() }
         shared.changed()

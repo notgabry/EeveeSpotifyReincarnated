@@ -248,7 +248,6 @@ struct EeveeSpotify: Tweak {
         HideJam.activate()
         NativeOfflineLyrics.shared.start()
         EeveeOfflineLyricsDownloader.shared.start()
-        UnstreamDownloadManager.shared.start()
         if UserDefaults.experimentsOptions.showInstagramDestination {
             RemoteFlags.shared.force(InstagramShareFlags.all, by: "Instagram")
         }
