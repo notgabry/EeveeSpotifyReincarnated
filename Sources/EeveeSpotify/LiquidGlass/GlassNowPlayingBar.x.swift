@@ -40,6 +40,12 @@ enum GlassNowPlayingBar {
         options.albumTint ? albumColor?.withAlphaComponent(0.2) : nil
     }
 
+    /// Re-applies the lift above the glass tab bar after the tab bar changed height.
+    static func refreshLift() {
+        guard let container else { return }
+        DispatchQueue.main.async { style(container) }
+    }
+
     static func style(_ container: UIViewController) {
         _ = observer
         self.container = container
