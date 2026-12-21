@@ -1,9 +1,9 @@
-#import "Localization.h"
 #import "ArtistDownloadComponents.h"
 #import "ArtistArtworkLoader.h"
 #import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
 #import "ProgressAnimation.h"
+#import "Localization.h"
 
 UIImage *SAPArtistArtworkPlaceholder(void) {
     static UIImage *image;static dispatch_once_t once;dispatch_once(&once,^{
@@ -36,7 +36,7 @@ UIImage *SAPArtistArtworkPlaceholder(void) {
 }
 - (void)updateDownloaded:(NSUInteger)downloaded total:(NSUInteger)total progress:(double)progress {
     SAPSetProgressRing(_progressRing,progress,self.window!=nil && !UIAccessibilityIsReduceMotionEnabled());
-    self.accessibilityLabel=[NSString stringWithFormat:SAPLocalized(@"partially_downloaded_of_tracks"),(unsigned long)downloaded,(unsigned long)total];
+    self.accessibilityLabel=[NSString stringWithFormat:SAPT(@"Partially downloaded, %lu of %lu tracks"),(unsigned long)downloaded,(unsigned long)total];
 }
 - (void)didMoveToWindow {
     [super didMoveToWindow];
@@ -44,18 +44,27 @@ UIImage *SAPArtistArtworkPlaceholder(void) {
 }
 @end
 
+// A row holds one release, so its subtitle names the kind in the singular; section headers keep the plural.
+NSString *SAPReleaseKindTitle(NSString *category) {
+    if([category isEqualToString:@"Albums"])return SAPT(@"Album");
+    if([category isEqualToString:@"Singles"])return SAPT(@"Single");
+    if([category isEqualToString:@"EPs"])return SAPT(@"EP");
+    if([category isEqualToString:@"Compilations"])return SAPT(@"Compilation");
+    return SAPT(category);
+}
+
 NSString *SAPArtistReleaseCategoryTitle(NSDictionary *release) {
     NSString *category=release[@"category"];
-    if(![category isEqualToString:@"appears_on"])return category ? SAPLocalized(category) : nil;
+    if(![category isEqualToString:@"Appears on"])return SAPReleaseKindTitle(category);
     NSString *type;
     switch([release[@"type"]unsignedIntegerValue]) {
-        case 1:type=SAPLocalized(@"album");break;
-        case 2:type=SAPLocalized(@"single");break;
-        case 3:type=SAPLocalized(@"compilation");break;
-        case 4:type=@"EP";break;
-        default:type=SAPLocalized(@"unknown_type");break;
+        case 1:type=SAPT(@"Album");break;
+        case 2:type=SAPT(@"Single");break;
+        case 3:type=SAPT(@"Compilation");break;
+        case 4:type=SAPT(@"EP");break;
+        default:type=SAPT(@"Other");break;
     }
-    return [NSString stringWithFormat:SAPLocalized(@"appears_on_2"),type];
+    return [NSString stringWithFormat:SAPT(@"Appears on (%@)"),type];
 }
 
 NSString *SAPArtistTrackCounter(NSUInteger downloaded,NSUInteger total) {
@@ -65,7 +74,7 @@ NSString *SAPArtistTrackCounter(NSUInteger downloaded,NSUInteger total) {
         NSString *padding=[@"" stringByPaddingToLength:totalDigits-downloadedText.length withString:@" " startingAtIndex:0];
         downloadedText=[padding stringByAppendingString:downloadedText];
     }
-    return [NSString stringWithFormat:SAPLocalized(@"tracks_4"),downloadedText,(unsigned long)total];
+    return [NSString stringWithFormat:SAPT(@"%@ / %lu tracks"),downloadedText,(unsigned long)total];
 }
 
 UIImageView *SAPArtistStateIcon(NSString *symbol,UIColor *color,NSString *label) {
@@ -91,15 +100,15 @@ UIImageView *SAPArtistStateIcon(NSString *symbol,UIColor *color,NSString *label)
         NSUInteger done=[display[@"downloaded_tracks"]unsignedIntegerValue],total=[display[@"total_tracks"]unsignedIntegerValue];double value=[display[@"progress"]doubleValue];
         if(!self.progressIndicator)self.progressIndicator=[[SAPArtistProgressAccessory alloc]initWithDownloaded:done total:total progress:value];
         else [self.progressIndicator updateDownloaded:done total:total progress:value];
-        if(frozen)self.progressIndicator.accessibilityLabel=[NSString stringWithFormat:SAPLocalized(@"stopped_last_download_progress_percent"),MIN(1,MAX(0,value))*100];
+        if(frozen)self.progressIndicator.accessibilityLabel=[NSString stringWithFormat:SAPT(@"Paused at %.0f percent"),MIN(1,MAX(0,value))*100];
         self.indicatorKind=frozen?@"stopped":kind;return self.progressIndicator;
     }
-    if(!self.staticIndicator)self.staticIndicator=SAPArtistStateIcon(@"arrow.down.circle",UIColor.secondaryLabelColor,SAPLocalized(@"not_downloaded"));
+    if(!self.staticIndicator)self.staticIndicator=SAPArtistStateIcon(@"arrow.down.circle",UIColor.secondaryLabelColor,SAPT(@"Not downloaded"));
     if(![self.indicatorKind isEqual:kind]) {
         BOOL full=[kind isEqual:@"downloaded"],unknown=[kind isEqual:@"unknown"];
         self.staticIndicator.image=[UIImage systemImageNamed:full?@"checkmark.circle":unknown?@"questionmark.circle":@"arrow.down.circle"];
         self.staticIndicator.tintColor=full?UIColor.systemGreenColor:UIColor.secondaryLabelColor;
-        self.staticIndicator.accessibilityLabel=full?SAPLocalized(@"downloaded_2"):unknown?SAPLocalized(@"download_state_unavailable"):SAPLocalized(@"not_downloaded");
+        self.staticIndicator.accessibilityLabel=full?SAPT(@"Downloaded"):unknown?SAPT(@"Download state unavailable"):SAPT(@"Not downloaded");
         self.indicatorKind=kind;
     }
     return self.staticIndicator;
@@ -145,10 +154,10 @@ UIImageView *SAPArtistStateIcon(NSString *symbol,UIColor *color,NSString *label)
         self.categoryTitle.font=[UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
         self.categoryTitle.adjustsFontForContentSizeCategory=YES;self.categoryTitle.textColor=UIColor.secondaryLabelColor;
         self.categoryTitle.numberOfLines=1;
-        self.catalogProgressLabel=[UILabel new];self.catalogProgressLabel.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];self.catalogProgressLabel.textColor=UIColor.secondaryLabelColor;self.catalogProgressLabel.adjustsFontSizeToFitWidth=YES;self.catalogProgressLabel.minimumScaleFactor=.7;self.catalogProgressLabel.hidden=YES;
+        self.catalogProgressLabel=[UILabel new];self.catalogProgressLabel.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];self.catalogProgressLabel.adjustsFontForContentSizeCategory=YES;self.catalogProgressLabel.textColor=UIColor.secondaryLabelColor;self.catalogProgressLabel.adjustsFontSizeToFitWidth=YES;self.catalogProgressLabel.minimumScaleFactor=.7;self.catalogProgressLabel.hidden=YES;
         UIStackView *titles=[[UIStackView alloc]initWithArrangedSubviews:@[self.categoryTitle,self.catalogProgressLabel]];titles.axis=UILayoutConstraintAxisHorizontal;titles.alignment=UIStackViewAlignmentCenter;titles.spacing=8;titles.translatesAutoresizingMaskIntoConstraints=NO;
         self.selectionButton=[UIButton buttonWithType:UIButtonTypeCustom];self.selectionButton.translatesAutoresizingMaskIntoConstraints=NO;
-        UIImageSymbolConfiguration *selectionSymbol=[UIImageSymbolConfiguration configurationWithPointSize:17.0*1.2 weight:UIImageSymbolWeightRegular];
+        UIImageSymbolConfiguration *selectionSymbol=[UIImageSymbolConfiguration configurationWithTextStyle:UIFontTextStyleTitle3];
         [self.selectionButton setImage:[UIImage systemImageNamed:@"circle" withConfiguration:selectionSymbol] forState:UIControlStateNormal];
         [self.selectionButton setImage:[UIImage systemImageNamed:@"checkmark.circle.fill" withConfiguration:selectionSymbol] forState:UIControlStateSelected];
         self.selectionButton.tintColor=UIColor.systemGreenColor;
@@ -171,4 +180,3 @@ UIImageView *SAPArtistStateIcon(NSString *symbol,UIColor *color,NSString *label)
     return self;
 }
 @end
-

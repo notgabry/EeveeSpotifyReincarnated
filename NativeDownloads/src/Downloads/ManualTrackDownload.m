@@ -6,6 +6,7 @@
 #import "PlayerTrace.h"
 #import "Diagnostics.h"
 #import "Deadline.h"
+#import "EncodedAudio.h"
 #import "DiagnosticTrace.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -34,6 +35,8 @@ static NSUInteger nativeState, progress, polls, consecutiveComplete, generation;
 static NSNumber *responseCode, *offlineAllowed, *streamError;
 static BOOL itemFound, polling, sentRequest, watchItems, existingDownload;
 static void (^notify)(NSString *);
+// The job's last line, with whether it failed. Completed and cancelled are not failures.
+static void (^notifyDone)(NSString *, BOOL);
 static atomic_bool active;
 static SAPTraceID jobTraceOperation;
 #ifdef SAP_TESTING
@@ -143,7 +146,10 @@ static void finish(NSString *newPhase, NSString *message) {
     [json writeToURL:[documents URLByAppendingPathComponent:@"SpotifyAudioProbeDownload.json"] atomically:YES];
     }
 #endif
-    sendMessage(message); notify = nil; jobTransport = nil; jobCandidates = nil;
+    void (^done)(NSString *, BOOL) = notifyDone;
+    BOOL failure = ![newPhase isEqual:@"completed"] && ![newPhase isEqual:@"cancelled"];
+    if (done) dispatch_async(dispatch_get_main_queue(), ^{ done(message, failure); });
+    notify = nil; notifyDone = nil; jobTransport = nil; jobCandidates = nil;
 }
 // The bridge's completion is void (^)(NSData *), confirmed at 0x10a03ea78;
 // a zero-length NSData is a valid protobuf default response, nil is not.
@@ -206,11 +212,14 @@ static void single(NSString *method,NSData *payload,void (^completion)(NSArray *
     call.expected=generation;call.expectedRoute=routeGeneration;[calls addObject:call];invokeSingle(call);
 }
 static NSString *timeoutMessage(void) {
-    if (!sentRequest) return SAPLocalized(@"getitems_did_not_return_the_track");
-    if (!responseCode) return SAPLocalized(@"offline_adddownload_did_not_reply_within");
+    if (!sentRequest) return SAPT(@"Spotify did not answer in time, so the download did not start. Play a song, then try again.");
+    if (!responseCode) return SAPT(@"Spotify did not confirm the download in time. Check Downloaded tracks later, or try again.");
+    if (streamError.unsignedLongLongValue == 23 && offlineAllowed && !offlineAllowed.boolValue) {
+        return SAPT(@"Spotify has offline playback turned off for this device. Open Troubleshooting > Offline devices to turn it on.");
+    }
     if (streamError.unsignedLongLongValue)
-        return [NSString stringWithFormat:SAPLocalized(@"the_download_start_is_not_confirmed"), errorName(streamError.unsignedLongLongValue), streamError];
-    return SAPLocalized(@"the_api_accepted_the_command_but");
+        return SAPT(@"Spotify could not start the download. Try again. If it keeps failing, send a log from Troubleshooting.");
+    return SAPT(@"Spotify accepted the download but did not start it. Try again later.");
 }
 static void readItem(NSArray *fields) {
     itemFound = NO; nativeState = progress = 0;
@@ -225,13 +234,13 @@ static void queryItem(void) {
     if (polling) return; polling = YES;
     single(@"GetItems", SAPProtoBytes(1, [jobURL.absoluteString dataUsingEncoding:NSUTF8StringEncoding]), ^(NSArray *fields) {
         polling = NO; polls++;
-        if (!fields) { finish(@"invalid_response", SAPLocalized(@"no_valid_getitems_response_downloading_is")); return; }
+        if (!fields) { finish(@"invalid_response", SAPT(@"Spotify sent an answer Pixie could not read. Try again.")); return; }
         readItem(fields);
         if(!itemFound || nativeState!=1)errorStateSince=0;
         if (itemFound && nativeState == 3) {
-            phase = @"verifying"; detail = SAPLocalized(@"spotify_reported_the_track_as_downloaded");
+            phase = @"verifying"; detail = SAPT(@"Spotify reports the track as downloaded. Checking once more");
             if (++consecutiveComplete >= 2) {
-                finish(@"completed", [NSString stringWithFormat:SAPLocalized(@"spotify_twice_reported_as_downloaded_offline"), title]); return;
+                finish(@"completed", [NSString stringWithFormat:SAPT(@"“%@” is downloaded. Find it in Spotify's downloads."), title]); return;
             }
         } else {
             consecutiveComplete = 0;
@@ -243,21 +252,20 @@ static void queryItem(void) {
                 if(!errorStateSince)errorStateSince=now;
                 if(now-errorStateSince<errorSettleSeconds) {
                     phase=@"waiting_error_update";
-                    detail=SAPLocalized(@"the_core_still_reports_error_waiting");
+                    detail=SAPT(@"Spotify reported a problem. Waiting to see if it clears");
                     publish();return;
                 }
                 NSDictionary *nativeError=SAPJournalNativeErrorForURI(jobURL.absoluteString);
                 double since=(commandSentAt>0?commandSentAt:started)+kCFAbsoluteTimeIntervalSince1970;
                 BOOL fresh=[nativeError[@"at"] doubleValue]>=since;
                 if(fresh && ([nativeError[@"code"] integerValue]==7004 || [nativeError[@"name"] isEqual:@"key_denied"] || [nativeError[@"name"] isEqual:@"sync_error_offline_key_failed"])) {
-                    finish(@"failed",SAPLocalized(@"the_core_reported_key_denied_7004"));return;
+                    finish(@"failed",SAPT(@"Spotify refused the playback key for this track (key_denied / 7004). Try again later."));return;
                 }
-                NSString *code = streamError ? [NSString stringWithFormat:SAPLocalized(@"core_event"), errorName(streamError.unsignedLongLongValue), streamError] : @"";
-                finish(@"failed", [SAPLocalized(@"the_track_remained_in_error_for") stringByAppendingString:code]); return;
+                finish(@"failed", SAPT(@"Spotify could not download this track. Try again later. If it keeps failing, send a log from Troubleshooting.")); return;
             }
-            if (itemFound && nativeState == 5) { phase = @"downloading"; detail = [NSString stringWithFormat:SAPLocalized(@"spotify_is_downloading_the_track"), (unsigned long)progress]; }
-            else if (itemFound && (nativeState == 4 || nativeState == 6)) { phase = @"queued"; detail = SAPLocalized(@"track_queued_in_spotify"); }
-            else if (itemFound && nativeState == 7) { finish(@"failed", SAPLocalized(@"spotify_reported_waiting_limit_exceeded_the")); return; }
+            if (itemFound && nativeState == 5) { phase = @"downloading"; detail = [NSString stringWithFormat:SAPT(@"Downloading (%lu%%)"), (unsigned long)progress]; }
+            else if (itemFound && (nativeState == 4 || nativeState == 6)) { phase = @"queued"; detail = SAPT(@"Waiting in Spotify's download queue"); }
+            else if (itemFound && nativeState == 7) { finish(@"failed", SAPT(@"Spotify's download limit is reached. Remove some downloads in Spotify, then try again.")); return; }
         }
         publish();
     });
@@ -272,7 +280,7 @@ static void check(void) {
         return;
     }
     if (elapsed >= totalTimeoutSeconds) {
-        finish(@"timeout", SAPLocalized(@"completion_was_not_confirmed_within_10")); return;
+        finish(@"timeout", SAPT(@"The download did not finish within 10 minutes. Pixie stopped checking. Look for it in Downloaded tracks later.")); return;
     }
     if (elapsed >= startTimeoutSeconds && (!watchItems || !itemFound || nativeState == 0 || nativeState == 2)) {
         finish(@"unconfirmed", timeoutMessage()); return;
@@ -283,12 +291,12 @@ static void addDownload(void) {
     commandSentAt=CFAbsoluteTimeGetCurrent();
     sentRequest = YES; phase = @"requesting"; publish();
     single(@"AddDownload", SAPProtoBytes(2, [jobURL.absoluteString dataUsingEncoding:NSUTF8StringEncoding]), ^(NSArray *fields) {
-        if (!fields) { finish(@"invalid_response", SAPLocalized(@"invalid_offline_adddownload_response_downloading_is")); return; }
+        if (!fields) { finish(@"invalid_response", SAPT(@"Spotify sent an answer Pixie could not read. The download may not have started. Try again.")); return; }
         responseCode = @(SAPProtoNumber(fields, 1, 0));
         if (responseCode.unsignedLongLongValue) {
-            finish(@"rejected", [NSString stringWithFormat:SAPLocalized(@"offline_adddownload_returned_this_is_the"), errorName(responseCode.unsignedLongLongValue), responseCode]); return;
+            finish(@"rejected", SAPT(@"Spotify refused the download. Try again later. If it keeps failing, send a log from Troubleshooting.")); return;
         }
-        watchItems = YES; phase = @"accepted"; detail = SAPLocalized(@"offline_adddownload_returned_success_checking_that");
+        watchItems = YES; phase = @"accepted"; detail = SAPT(@"Spotify accepted the download. Checking that it finishes");
         publish(); sendMessage(detail); queryItem();
     });
 }
@@ -324,7 +332,7 @@ static void startRequest(void) {
     if (itemFound && (nativeState == 3 || nativeState == 4 || nativeState == 5 || nativeState == 6)) {
         existingDownload = YES; watchItems = YES;
         consecutiveComplete = nativeState == 3 ? 1 : 0;
-        phase = @"checking_existing"; detail = SAPLocalized(@"the_track_is_already_downloaded_or");
+        phase = @"checking_existing"; detail = SAPT(@"This track is already downloaded or downloading. Checking its status");
         publish();
     } else addDownload();
 }
@@ -332,10 +340,10 @@ static void selectNextCandidate(void) {
     for (SAPOfflineCall *call in calls) { cancelCallDeadline(call);SAPCancelTransportHandle(call.lifetime); call.lifetime = nil;call.completion=nil; }
     [calls removeAllObjects]; routeGeneration++;
     if (candidateIndex >= jobCandidates.count) {
-        finish(@"transport_unavailable", SAPLocalized(@"no_available_core_transport_replied_to")); return;
+        finish(@"transport_unavailable", SAPT(@"Spotify did not respond, so the download did not start. Play a song, then try again.")); return;
     }
     jobTransport = jobCandidates[candidateIndex++]; candidateStarted = CFAbsoluteTimeGetCurrent();
-    phase = @"probing_transport"; detail = SAPLocalized(@"checking_downloader_access_through_getitems"); publish();
+    phase = @"probing_transport"; detail = SAPT(@"Connecting to Spotify's downloader"); publish();
     single(@"GetItems", SAPProtoBytes(1, [jobURL.absoluteString dataUsingEncoding:NSUTF8StringEncoding]), ^(NSArray *fields) {
         if (!fields) { selectNextCandidate(); return; }
         routeVerified = YES; SAPRememberTransport(jobTransport, NO, YES); polls++; readItem(fields);
@@ -345,7 +353,7 @@ static void selectNextCandidate(void) {
 void SAPInstallTrackDownloader(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        detail=SAPLocalized(@"no_download_started");
+        detail=SAPT(@"No download started");
         SAPInitializeTransportRuntime();
         [NSNotificationCenter.defaultCenter addObserverForName:SAPDiagnosticsDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note){
             dispatch_async(SAPTransportWorker(),^{
@@ -362,28 +370,62 @@ void SAPInstallTrackDownloader(void) {
         installed=SAPInstallSpotifyTransportHooks();publish();
     });
 }
+NSString *SAPCurrentTrackURI(void) {
+    id state = SAPTransportObject(SAPTransportPlayer(), @"state"), track = SAPTransportObject(state, @"track"), uri = SAPTransportObject(track, @"URI");
+    return [uri isKindOfClass:NSURL.class] ? [uri absoluteString] : [uri isKindOfClass:NSString.class] ? uri : nil;
+}
 void SAPDownloadCurrentTrack(void (^message)(NSString *)) {
+    id track = SAPTransportObject(SAPTransportObject(SAPTransportPlayer(), @"state"), @"track");
+    SAPDownloadTrack(SAPCurrentTrackURI(), SAPTransportObject(track, @"trackTitle"), message);
+}
+void SAPReadTrackOfflineState(NSString *trackURI, void (^completion)(NSInteger state)) {
+    if (!completion) return;
+    if (![trackURI isKindOfClass:NSString.class] || ![trackURI hasPrefix:@"spotify:track:"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(-1); }); return;
+    }
+    SAPCallReadOnlyServiceCancellable(@"spotify.offline_esperanto.proto.Offline", @"GetItems",
+        SAPProtoBytes(1, [trackURI dataUsingEncoding:NSUTF8StringEncoding]), ^(NSData *data, NSString *error) {
+        NSInteger state = -1;
+        // An answer without this track counts as not downloaded.
+        if (!error && data) {
+            state = 0;
+            for (NSDictionary *field in SAPProtoFields(data)) {
+                if ([field[@"number"] unsignedIntValue] != 1 || [field[@"wire"] unsignedIntValue] != 2) continue;
+                NSArray *item = SAPProtoFields(field[@"value"]);
+                if ([SAPProtoString(item, 1) isEqual:trackURI]) { state = (NSInteger)SAPProtoNumber(item, 2, 0); break; }
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(state); });
+    });
+}
+void SAPDownloadTrack(NSString *urlString, NSString *trackTitle, void (^message)(NSString *)) {
+    SAPDownloadTrackReporting(urlString, trackTitle, message, message ? ^(NSString *text, BOOL failure) { message(text); } : nil);
+}
+void SAPDownloadTrackReporting(NSString *urlString, NSString *trackTitle, void (^message)(NSString *), void (^done)(NSString *, BOOL)) {
     SAPInstallTrackDownloader();
     SAPTraceID trace=SAPTraceCurrentOperation();if(!trace&&SAPTraceIsActive())trace=SAPTraceBegin(@"download_current_track",@"pixie_api",@{});
     if(SAPDiagnosticsEnabled())SAPJournalRefresh(@"download button");
-    if (atomic_load(&active)) { if (message) message(SAPTrackDownloadSummary()); return; }
-    id state = SAPTransportObject(SAPTransportPlayer(), @"state"), track = SAPTransportObject(state, @"track"), uri = SAPTransportObject(track, @"URI");
-    NSString *urlString = [uri isKindOfClass:NSURL.class] ? [uri absoluteString] : [uri isKindOfClass:NSString.class] ? uri : nil;
-    NSString *trackTitle = SAPTransportObject(track, @"trackTitle");
+    // Another download is running, so this one did not start.
+    if (atomic_load(&active)) { if (done) done(SAPTrackDownloadSummary(), YES); return; }
+    if (![urlString isKindOfClass:NSString.class]) urlString = nil;
     NSString *identifier = [urlString hasPrefix:@"spotify:track:"] ? [urlString substringFromIndex:14] : nil;
     NSCharacterSet *invalid = [NSCharacterSet characterSetWithCharactersInString:@"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"].invertedSet;
     if (identifier.length != 22 || [identifier rangeOfCharacterFromSet:invalid].location != NSNotFound) {
         SAP_JOURNAL_ACTION(@"single_track_rejected",@{@"reason":@"current_track_uri_unavailable"});
-        if (message) message(SAPLocalized(@"could_not_identify_the_current_music")); return;
+        if (done) done(SAPT(@"Pixie could not find the current song. Play it on this iPhone, then try again."), YES); return;
     }
     NSArray *available = SAPTransportCandidates(); id currentTransport = available.firstObject; Method method;
     if (!SAPTransportSignature(object_getClass(currentTransport), NSSelectorFromString(@"callSingle:method:payload:onResponse:"), 6, '@', &method)) {
         SAP_JOURNAL_ACTION(@"single_track_rejected",@{@"track_uri":urlString,@"reason":@"spotify_transport_unavailable"});
-        if (message) message(SAPLocalized(@"the_spotify_core_transport_is_not")); return;
+        if (done) done(SAPT(@"Spotify is not ready yet. Play a song, then try again."), YES); return;
     }
     SAP_JOURNAL_ACTION(@"single_track_requested",@{@"track_uri":urlString,@"transport_available":@YES});
     dispatch_async(SAPTransportWorker(), ^{
-        if (atomic_load(&active)) return;
+        // Another call got in between the check above and this one.
+        if (atomic_load(&active)) {
+            if (done) dispatch_async(dispatch_get_main_queue(), ^{ done(SAPTrackDownloadSummary(), YES); });
+            return;
+        }
         jobTraceOperation=trace;
         generation++; jobCandidates = available; candidateIndex = 0; routeVerified = NO; exceptionName = nil;
         jobURL = [NSURL URLWithString:urlString];
@@ -392,9 +434,9 @@ void SAPDownloadCurrentTrack(void (^message)(NSString *)) {
         commandSentAt=errorStateSince=0;
         itemFound = polling = sentRequest = watchItems = existingDownload = NO;
         responseCode = offlineAllowed = streamError = nil;
-        phase = @"preparing_native"; detail = SAPLocalized(@"preparing_the_native_download_manager");
-        started = CFAbsoluteTimeGetCurrent(); notify = [message copy]; publishActivity(YES);
-        sendMessage([NSString stringWithFormat:SAPLocalized(@"requesting_for_spotify_offline_storage"), title]);
+        phase = @"preparing_native"; detail = SAPT(@"Preparing the download");
+        started = CFAbsoluteTimeGetCurrent(); notify = [message copy]; notifyDone = [done copy]; publishActivity(YES);
+        sendMessage([NSString stringWithFormat:SAPT(@"Starting the download of “%@”."), title]);
         timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, SAPTransportWorker());
         dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(pollSeconds * NSEC_PER_SEC)),
             (uint64_t)(pollSeconds * NSEC_PER_SEC), (uint64_t)(pollSeconds / 10 * NSEC_PER_SEC));
@@ -413,19 +455,21 @@ void SAPDownloadCurrentTrack(void (^message)(NSString *)) {
     });
 }
 void SAPDownloadCurrentAlbum(void (^message)(NSString *)) {
-    SAPInstallTrackDownloader();
-    SAPTraceID trace=SAPTraceCurrentOperation();if(!trace&&SAPTraceIsActive())trace=SAPTraceBegin(@"download_current_album",@"pixie_api",@{});
     id state = SAPTransportObject(SAPTransportPlayer(), @"state"), track = SAPTransportObject(state, @"track");
     id value = SAPTransportObject(track, @"albumURI");
-    NSString *albumURI = [value isKindOfClass:NSURL.class] ? [value absoluteString] :
-                         [value isKindOfClass:NSString.class] ? value : nil;
+    SAPDownloadAlbum([value isKindOfClass:NSURL.class] ? [value absoluteString] : value, message);
+}
+void SAPDownloadAlbum(NSString *albumURI, void (^message)(NSString *)) {
+    SAPInstallTrackDownloader();
+    SAPTraceID trace=SAPTraceCurrentOperation();if(!trace&&SAPTraceIsActive())trace=SAPTraceBegin(@"download_current_album",@"pixie_api",@{});
+    if (![albumURI isKindOfClass:NSString.class]) albumURI = nil;
     NSString *prefix = @"spotify:album:";
     NSString *identifier = [albumURI hasPrefix:prefix] ? [albumURI substringFromIndex:prefix.length] : nil;
     NSCharacterSet *invalid = [NSCharacterSet characterSetWithCharactersInString:
         @"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"].invertedSet;
     if (identifier.length != 22 || [identifier rangeOfCharacterFromSet:invalid].location != NSNotFound) {
         SAP_JOURNAL_ACTION(@"album_rejected",@{@"reason":@"current_album_uri_unavailable"});
-        if (message) message(SAPLocalized(@"could_not_identify_the_current_track"));
+        if (message) message(SAPT(@"Pixie could not find the album of the current song. Play the song on this iPhone, then try again."));
         return;
     }
     SAP_JOURNAL_ACTION(@"album_requested",@{@"album_uri":albumURI});
@@ -434,14 +478,14 @@ void SAPDownloadCurrentAlbum(void (^message)(NSString *)) {
         if (!ready) { SAP_JOURNAL_ACTION(@"album_preparation_failed",@{@"album_uri":albumURI,@"reason":reason?:@""});albumMessage(reply, reason); return; }
         dispatch_async(SAPTransportWorker(), ^{
             if (albumCall) {
-                albumMessage(reply, SAPLocalized(@"an_album_download_request_is_already"));
+                albumMessage(reply, SAPT(@"An album download is already starting. Wait for it to finish."));
                 return;
             }
             id endpoint = SAPTransportCandidates().firstObject;
             SEL selector = NSSelectorFromString(@"callSingle:method:payload:onResponse:");
             Method method;
             if (!SAPTransportSignature(object_getClass(endpoint), selector, 6, '@', &method)) {
-                albumMessage(reply, SAPLocalized(@"the_spotify_downloader_transport_is_unavailable"));
+                albumMessage(reply, SAPT(@"Spotify is not ready yet. Play a song, then try again."));
                 return;
             }
             SAPAlbumDownloadCall *call = [SAPAlbumDownloadCall new];
@@ -458,15 +502,13 @@ void SAPDownloadCurrentAlbum(void (^message)(NSString *)) {
                     finishAlbumCall(call, NO);
                     if (!fields) {
                         SAP_JOURNAL_ACTION(@"album_add_reply_invalid",@{@"album_uri":albumURI,@"response_bytes":@([response isKindOfClass:NSData.class]?response.length:0)});
-                        albumMessage(reply, SAPLocalized(@"spotify_returned_an_invalid_reply_the"));
+                        albumMessage(reply, SAPT(@"Spotify sent an answer Pixie could not read. The album may not be downloading. Check Spotify, or try again."));
                         return;
                     }
                     uint64_t code = SAPProtoNumber(fields, 1, 0);
                     SAP_JOURNAL_ACTION(@"album_add_reply",@{@"album_uri":albumURI,@"result_code":@(code),@"response_bytes":@(response.length)});
                     if (code) {
-                        albumMessage(reply, [NSString stringWithFormat:
-                            SAPLocalized(@"spotify_rejected_the_album_download"),
-                            errorName(code), (unsigned long long)code]);
+                        albumMessage(reply, SAPT(@"Spotify refused to download the album. Try again later. If it keeps failing, send a log from Troubleshooting."));
                         return;
                     }
                     // A successful RPC acknowledges the command. Confirm that
@@ -484,16 +526,16 @@ void SAPDownloadCurrentAlbum(void (^message)(NSString *)) {
                                     @"returned_uri":returnedURI?:@"",@"state":@(SAPProtoNumber(context,2,0)),
                                     @"read_error":error?:@""});
                                 if (![returnedURI isEqualToString:albumURI]) {
-                                    albumMessage(reply, SAPLocalized(@"spotify_accepted_the_command_but_the_album"));
+                                    albumMessage(reply, SAPT(@"Spotify accepted the album, but it has not started downloading yet. Check its progress in Spotify."));
                                     return;
                                 }
                                 uint64_t state = SAPProtoNumber(context, 2, 0);
                                 if (state == 3) {
-                                    albumMessage(reply, SAPLocalized(@"the_album_is_already_fully_downloaded"));
+                                    albumMessage(reply, SAPT(@"This album is already downloaded."));
                                 } else if (state == 2 || state == 4 || state == 5) {
-                                    albumMessage(reply, SAPLocalized(@"the_album_download_has_started_check"));
+                                    albumMessage(reply, SAPT(@"The album is downloading. Spotify shows its progress."));
                                 } else {
-                                    albumMessage(reply, SAPLocalized(@"spotify_accepted_the_command_but_the"));
+                                    albumMessage(reply, SAPT(@"Spotify accepted the album, but it is not downloading yet. Check again in Spotify later."));
                                 }
                             });});
                     });
@@ -506,14 +548,14 @@ void SAPDownloadCurrentAlbum(void (^message)(NSString *)) {
             } @catch (NSException *exception) {
                 SAP_JOURNAL_ACTION(@"album_add_exception",@{@"album_uri":albumURI,@"name":exception.name?:@"unknown"});
                 finishAlbumCall(call, YES);
-                albumMessage(reply, SAPLocalized(@"spotify_did_not_accept_the_album_download"));
+                albumMessage(reply, SAPT(@"Spotify did not accept the album download. Try again."));
                 return;
             }
             call.deadline = SAPScheduleDeadline(SAPTransportWorker(), 30, ^{
                 if (albumCall != call) return;
                 SAP_JOURNAL_ACTION(@"album_add_timeout",@{@"album_uri":albumURI,@"seconds":@30});
                 finishAlbumCall(call, YES);
-                albumMessage(reply, SAPLocalized(@"spotify_did_not_answer_within_30"));
+                albumMessage(reply, SAPT(@"Spotify did not answer in time. The album may not be downloading. Try again."));
             });
         });
     });});
@@ -521,7 +563,7 @@ void SAPDownloadCurrentAlbum(void (^message)(NSString *)) {
 void SAPVerifyCurrentTrack(void (^message)(NSString *)) {
     id value=SAPTransportObject(SAPTransportObject(SAPTransportObject(SAPTransportPlayer(),@"state"),@"track"),@"URI");
     NSString *uri=[value isKindOfClass:NSURL.class]?[value absoluteString]:[value isKindOfClass:NSString.class]?value:nil;
-    if(![uri hasPrefix:@"spotify:track:"]) {SAP_JOURNAL_ACTION(@"verify_track_rejected",@{@"reason":@"current_track_uri_unavailable"});if(message)message(SAPLocalized(@"the_current_music_track_is_not"));return;}
+    if(![uri hasPrefix:@"spotify:track:"]) {SAP_JOURNAL_ACTION(@"verify_track_rejected",@{@"reason":@"current_track_uri_unavailable"});if(message)message(SAPT(@"Pixie could not find the current song. Play it, then try again."));return;}
     SAP_JOURNAL_ACTION(@"verify_track_requested",@{@"track_uri":uri});
     if(SAPDiagnosticsEnabled())SAPReadNativeTrackState(uri);
     SAPJournalVerifyTrack(uri,^(NSDictionary *track){
@@ -529,13 +571,12 @@ void SAPVerifyCurrentTrack(void (^message)(NSString *)) {
             @"state_code":track[@"state_code"]?:NSNull.null,@"progress":track[@"progress"]?:NSNull.null});
         if(!message)return;
         if(!track || [track[@"state"] isEqual:@"unseen"]) {
-            message(SAPDiagnosticsEnabled()?SAPLocalized(@"the_core_did_not_confirm_this"):SAPLocalized(@"the_core_did_not_confirm_this_track"));return;
+            message(SAPDiagnosticsEnabled()?SAPT(@"Spotify did not report this track's status. The log has the details."):SAPT(@"Spotify did not report this track's status. Turn on Diagnostics for details."));return;
         }
         if(!SAPDiagnosticsEnabled()) {
-            message([NSString stringWithFormat:SAPLocalized(@"core_progress"),uri,track[@"state"],track[@"state_code"],track[@"progress"]?:@0]);return;
+            message([NSString stringWithFormat:SAPT(@"Spotify reports this track as %@, %@%% downloaded."),track[@"state"],track[@"progress"]?:@0]);return;
         }
-        message([NSString stringWithFormat:SAPLocalized(@"core_row_icon_observation_data_and"),uri,track[@"state"],track[@"state_code"],
-            track[@"legacy_state"]?:SAPLocalized(@"not_received"),track[@"ui_status"]?:SAPLocalized(@"not_observed_2")]);
+        message([NSString stringWithFormat:SAPT(@"Spotify reports this track as %@. The log has the details."),track[@"state"]]);
     });
 }
 void SAPCancelTrackDownload(void) {
@@ -559,7 +600,7 @@ void SAPCancelTrackDownload(void) {
                     @"lifetime_returned":@(lifetime!=nil),@"reply_confirmed":@NO});
             } @catch (NSException *exception) {}
         }
-        finish(@"cancelled", SAPLocalized(@"monitoring_stopped_if_the_command_was"));
+        finish(@"cancelled", SAPT(@"Download stopped."));
     });
 }
 BOOL SAPTrackDownloadActive(void) { return atomic_load(&active); }
@@ -573,9 +614,20 @@ NSDictionary *SAPTrackDownloadReportWithJournal(NSDictionary *journalReport) {
     report[@"journal_summary"] = (journalReport?SAPJournalSummaryForReport(journalReport):SAPJournalSummaryText()) ?: @"";
     report[@"history"] = recent;
     [report addEntriesFromDictionary:SAPTransportWatchReport()];
+    report[@"observed_audio_keys"]=@(SAPObservedAudioKeyCount());
     return report;
 }
 NSString *SAPTrackDownloadSummary(void) {
     os_unfair_lock_lock(&reportLock);NSDictionary *report=reportSnapshot;os_unfair_lock_unlock(&reportLock);
-    return [NSString stringWithFormat:@"%@%@%@", report[@"track_title"] ?: @"", [report[@"track_title"] length] ? @"\n" : @"", report[@"detail"] ?: SAPLocalized(@"no_download_started")];
+    return [NSString stringWithFormat:@"%@%@%@", report[@"track_title"] ?: @"", [report[@"track_title"] length] ? @"\n" : @"", report[@"detail"] ?: SAPT(@"No download started")];
 }
+#ifdef SAP_RUNTIME_TESTING
+id SAP14PlayerForTesting(void) { return SAPTransportPlayer(); }
+NSArray *SAP14TransportsForTesting(void) { return SAPTransportCandidates(); }
+void SAP14SeedServices(id seedPlayer, id seedTransport) {
+    SAPTransportSetPlayer(seedPlayer); SAPRememberTransport(seedTransport, NO, NO);
+}
+NSDictionary *SAP14ServiceInventory(void) {
+    return SAPTransportInventoryForTesting();
+}
+#endif

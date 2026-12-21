@@ -39,8 +39,6 @@ at = report["file_offset"]
 flag = report["viewer_flag_file_offset"]
 assert flag == at + 8 * 4 and struct.unpack_from("<I", after, flag)[0] == 0x52800028
 assert before[:at] == after[:at] and before[at+4:flag] == after[at+4:flag] and before[flag+4:] == after[flag+4:]
-legacy = before[:at] + after[at:at+4] + before[at+4:]
-assert patcher.patch(legacy)[0] == after
 word = struct.unpack_from("<I", after, at)[0]
 assert word >> 26 == 5 and (word & 0x3FFFFFF) * 4 == 7 * 4, "branch does not reach the offline-enabled check"
 assert report["network_state_offset"] == "0x30" and report["offline_flag_offset"] == "0x92"

@@ -1,7 +1,7 @@
 #import "NativeCacheMap.h"
+#import "NativeCacheMapProfile.h"
 #import "ExportKeyVault.h"
 #import "ExportCacheIndex.h"
-#import "ExportSites.h"
 #import "DiagnosticTrace.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <mach/mach.h>
@@ -34,14 +34,14 @@ static NSString *hex20(const uint8_t *bytes) {
 }
 void SAPNativeCacheObserve(const uint64_t *registers,uintptr_t imageBase) {
     // The entry itself is patched. Verify the next untouched native instructions.
-    uint8_t code[sizeof(SAPExportCacheKeyBody)];
-    if(!registers||!imageBase||imageBase>UINTPTR_MAX-SAPExportCacheKeyBodyOffset||
-       !readMemory(imageBase+SAPExportCacheKeyBodyOffset,code,sizeof(code))||memcmp(code,SAPExportCacheKeyBody,sizeof(code))) {
+    uint8_t code[sizeof(SAPCacheMapGuardCode)];
+    if(!registers||!imageBase||imageBase>UINTPTR_MAX-SAPCacheMapGuardOffset||
+       !readMemory(imageBase+SAPCacheMapGuardOffset,code,sizeof(code))||memcmp(code,SAPCacheMapGuardCode,sizeof(code))) {
         os_unfair_lock_lock(&mappingLock);guardFailures++;os_unfair_lock_unlock(&mappingLock);return;
     }
     uint8_t material[44]={0},descriptor[24]={0};
     uintptr_t owner=(uintptr_t)registers[0];
-    if(owner>UINTPTR_MAX-SAPExportCacheNamespaceOffset||!readMemory(owner+SAPExportCacheNamespaceOffset,material,20)||
+    if(owner>UINTPTR_MAX-SAPCacheMapOwnerOffset||!readMemory(owner+SAPCacheMapOwnerOffset,material,20)||
        !readMemory((uintptr_t)registers[1],descriptor,sizeof(descriptor))) {
         clearMemory(material,sizeof(material));clearMemory(descriptor,sizeof(descriptor));
         os_unfair_lock_lock(&mappingLock);guardVerified=YES;readFailures++;os_unfair_lock_unlock(&mappingLock);return;

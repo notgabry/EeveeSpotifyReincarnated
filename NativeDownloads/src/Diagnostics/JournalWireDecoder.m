@@ -1,4 +1,3 @@
-#import "SAPLog.h"
 #import "JournalPrivate.h"
 
 // --- разбор трафика сервиса Offline --------------------------------------
@@ -58,7 +57,7 @@ static void noteDownloadRequest(NSString *method, NSArray *request, NSString *so
     if ([method isEqual:@"AddDownload"]) { record->addRequests++; record->requestedAt = moment; }
     else record->removeRequests++;
     os_unfair_lock_unlock(&SAPJournalStateStorage.lock);
-    SAPLog(@"[Pixie] %@ %@ (%@)", method, shortIdentifier(uri), source ?: @"");
+    NSLog(@"[SpotifyAudioProbe] %@ %@ (%@)", method, shortIdentifier(uri), source ?: @"");
     SAPJournalWriterLog(@"request", @"%@ %@ source=%@", method, shortIdentifier(uri), source ?: @"");
 }
 static void noteDownloadResponse(NSString *method, NSArray *request, NSArray *response) {
@@ -70,7 +69,7 @@ static void noteDownloadResponse(NSString *method, NSArray *request, NSArray *re
     if ([method isEqual:@"AddDownload"]) record->requestError = @(code);
     os_unfair_lock_unlock(&SAPJournalStateStorage.lock);
     SAPJournalWriterLog(code ? @"rejected" : @"accepted", @"%@ %@ -> %@ (%llu)", method, shortIdentifier(uri), SAPJournalErrorName(code), (unsigned long long)code);
-    if (code) SAPLog(@"[Pixie] %@ %@ rejected: %@ (%llu)", method, shortIdentifier(uri), SAPJournalErrorName(code), (unsigned long long)code);
+    if (code) NSLog(@"[SpotifyAudioProbe] %@ %@ rejected: %@ (%llu)", method, shortIdentifier(uri), SAPJournalErrorName(code), (unsigned long long)code);
 }
 static void noteContexts(NSArray *response, NSString *source) {
     for (NSArray *info in SAPJournalSubMessages(response, 1)) {
@@ -81,7 +80,11 @@ static void noteContexts(NSArray *response, NSString *source) {
             NSUInteger state = (NSUInteger)SAPProtoNumber(context, 2, 0);
             double percent = round(floatField(context, 3) * 10) / 10;
             os_unfair_lock_lock(&SAPJournalStateStorage.lock);
-            NSMutableDictionary *entry = SAPJournalEntityFor(uri);
+            NSMutableDictionary *entry = SAPJournalStateStorage.entities[uri];
+            if (!entry) {
+                if (SAPJournalStateStorage.entities.count >= maximumEntities) [SAPJournalStateStorage.entities removeAllObjects];
+                entry = [NSMutableDictionary dictionary]; SAPJournalStateStorage.entities[uri] = entry;
+            }
             NSString *previousState = entry[@"state"] ?: @"";
             double previousPercent = [entry[@"percent_complete"] doubleValue];
             entry[@"uri"] = uri; entry[@"state"] = contextStateName(state); entry[@"state_code"] = @(state);
@@ -100,7 +103,11 @@ static void noteContextsProgress(NSArray *response) {
         if (!uri.length || !progress) continue;
         NSDictionary *value = progressDictionary(progress);
         os_unfair_lock_lock(&SAPJournalStateStorage.lock);
-        NSMutableDictionary *stored = SAPJournalEntityFor(uri);
+        NSMutableDictionary *stored = SAPJournalStateStorage.entities[uri];
+        if (!stored) {
+            if (SAPJournalStateStorage.entities.count >= maximumEntities) [SAPJournalStateStorage.entities removeAllObjects];
+            stored = [NSMutableDictionary dictionary]; SAPJournalStateStorage.entities[uri] = stored;
+        }
         NSMutableDictionary *previous=[stored[@"progress"] mutableCopy]; [previous removeObjectForKey:@"at"];
         NSMutableDictionary *comparable=[value mutableCopy]; [comparable removeObjectForKey:@"at"];
         BOOL changed=![previous isEqual:comparable];
@@ -228,10 +235,9 @@ void SAPJournalObserveCall(NSString *method, NSData *request, NSData *response, 
         if(!SAPDiagnosticsEnabled())return;
         @try { SAPJournalDecodeCall(copiedMethod, copiedRequest, copiedResponse, copiedSource); }
         @catch (NSException *exception) {
-            SAPLog(@"[Pixie] journal decode failed for %@: %@", copiedMethod, exception.name);
+            NSLog(@"[SpotifyAudioProbe] journal decode failed for %@: %@", copiedMethod, exception.name);
             SAPJournalWriterLog(@"decode", @"%@ failed: %@", copiedMethod, exception.name);
         }
         SAPJournalEndSessionIfIdle();
     });
 }
-

@@ -1,17 +1,20 @@
+#include "TargetProfile.h"
 #import "ExportObservation.h"
 #import "ExportRegisterFrame.h"
 #import "ExportObservationV2Patch.h"
 #import "ExportMediaUnsealPatch.h"
-#import "TargetProfile.h"
 #import "DiagnosticTrace.h"
 extern void SAPObserveMediaKeyPath(const uint64_t *,uintptr_t);
 extern void SAPObserveMediaRecord(const uint64_t *,uintptr_t);
+extern void SAPObserveAesCtr(const uint64_t *,uintptr_t);
+extern void SAPObserveAesBlock(const uint64_t *,uintptr_t);
 #import "NativeCacheMap.h"
 #import "TrackExport.h"
 #import "CacheStorageKey.h"
 #import <dlfcn.h>
 #import <mach/mach.h>
 #import <mach-o/loader.h>
+#import <mach-o/dyld.h>
 #import <os/lock.h>
 #include <stdatomic.h>
 static atomic_uintptr_t verifiedImage;
@@ -55,6 +58,23 @@ __attribute__((visibility("default"))) void SAPObserveExportBoundary(unsigned ki
 }
 static BOOL installed(uintptr_t base,uintptr_t offset,const uint8_t *head,size_t headSize,uintptr_t cave,const uint8_t *code,size_t codeSize) {
     uint8_t bytes[512];return base&&headSize<=sizeof(bytes)&&codeSize<=sizeof(bytes)&&readBytes(base+offset,bytes,headSize)&&!memcmp(bytes,head,headSize)&&readBytes(base+cave,bytes,codeSize)&&!memcmp(bytes,code,codeSize);
+}
+BOOL SAPExportAvailable(void) {
+    static atomic_int known;   // 0 not checked, 1 available, 2 unavailable
+    int state=atomic_load(&known);
+    if(state)return state==1;
+    BOOL available=NO;
+    // The executable is recognised by the profile's UUID, not its file name (LiveContainer and other hosts
+    // may load it under another path). Read-only: the UUID, then the cache-key observation point and its trampoline.
+    for(uint32_t i=0;i<_dyld_image_count();i++) {
+        uintptr_t base=(uintptr_t)_dyld_get_image_header(i);
+        if(!supported(base))continue;
+        available=installed(base,SAPExportV2CacheKeyOffset,SAPExportV2CacheKeyHead,sizeof(SAPExportV2CacheKeyHead),
+            SAPExportV2CacheKeyCaveOffset,SAPExportV2CacheKeyCode,sizeof(SAPExportV2CacheKeyCode));
+        break;
+    }
+    atomic_store(&known,available?1:2);
+    return available;
 }
 NSDictionary *SAPExportObservationReport(void) {
     uintptr_t base=atomic_load(&verifiedImage);

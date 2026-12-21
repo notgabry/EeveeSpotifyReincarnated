@@ -1,6 +1,6 @@
 """Install a guarded, runtime-selectable offline key-request argument.
 
-Only the verified Spotify 9.1.92 caller is redirected. A fixed build-time
+Only the verified Spotify 9.1.90 caller is redirected. A fixed build-time
 trampoline saves its live registers, reads a C atomic in SpotifyAudioProbe,
 then executes the original virtual call. No executable page is changed later.
 """

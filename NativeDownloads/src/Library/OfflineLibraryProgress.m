@@ -1,4 +1,3 @@
-#import "Localization.h"
 #import "OfflineLibraryProgress.h"
 // A page's immutable scope is indexed once. Event updates touch only the
 // cached aggregates; no whole-queue set copies are needed for progress frames.
@@ -78,10 +77,13 @@
     NSUInteger encoding=scope?aggregate.converting:self.converting.count;
     double fraction=self.packaging?self.packageFraction:(ids.count?(double)done/ids.count:0);
     if([self.phase isEqual:@"ready"])fraction=1;
-    NSString *message=self.message?:SAPLocalized(@"preparing_files_2");
-    if(!self.terminal && !self.packaging && ![ids containsObject:self.currentURI])message=done==ids.count?SAPLocalized(@"files_prepared_waiting_for_the_remaining"):SAPLocalized(@"waiting_for_selected_files");
-    if(!self.terminal && !self.packaging && encoding)message=[NSString stringWithFormat:SAPLocalized(@"converting_to_m4a_active"),(unsigned long)encoding];
-    return @{@"visible":@(ids.count>0),@"phase":self.phase?:@"preparing",@"completed":@(done),@"total":@(ids.count),@"failed":@(failed),@"fraction":@(fraction),@"message":message,@"active":@(!self.terminal)};
+    NSString *message=self.message?:@"Preparing files…";
+    // While preparing, the export reports the current track's name; the page shows it untranslated.
+    BOOL named=self.message && [self.phase isEqual:@"preparing"] && [ids containsObject:self.currentURI];
+    if(!self.terminal && !self.packaging && ![ids containsObject:self.currentURI])message=done==ids.count?@"Files prepared · Waiting for the remaining selection":@"Waiting for selected files…";
+    BOOL converting=!self.terminal && !self.packaging && encoding;
+    if(converting){message=[NSString stringWithFormat:@"Converting to M4A · %lu active",(unsigned long)encoding];named=NO;}
+    return @{@"visible":@(ids.count>0),@"phase":self.phase?:@"preparing",@"completed":@(done),@"total":@(ids.count),@"failed":@(failed),@"fraction":@(fraction),@"message":message,@"message_is_name":@(named),@"converting":@(converting?encoding:0),@"active":@(!self.terminal)};
 }
 - (NSString *)stateForTrackURI:(NSString *)uri {
     if(!uri.length||![self.identities containsObject:uri])return nil;

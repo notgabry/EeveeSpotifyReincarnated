@@ -1,6 +1,6 @@
-"""Guard native restriction updates in the exact supplied Spotify 9.1.92 binary.
+"""Guard native restriction updates in the exact supplied Spotify 9.1.90 binary.
 
-A small leaf trampoline in verified zero-filled __TEXT padding (header, or the tail after the last section) clamps the
+A small leaf trampoline in verified zero-filled __TEXT header padding clamps the
 six-argument setter's two nonnegative music limits before the original setter.
 No runtime code writes, extra imports, polling, key material or episode changes.
 """
@@ -42,7 +42,7 @@ def trampoline(cave=CAVE, setter=SETTER):
         0x52800000 | ((MINIMUM_TRACKS & 0xffff) << 5) | 7,
         0x72a00000 | ((MINIMUM_TRACKS >> 16) << 5) | 7,
         0x6b00001f | (7 << 16) | (2 << 5),
-        0x2a0703e2,                      # mov w2,w7: exact native-sized 10k track quota
+        0x1a800000 | (7 << 16) | (0xa << 12) | (2 << 5) | 2,
         0xaa1e03e6,                      # original mov x6,x30
     ]
     words.append(branch(cave + len(words) * 4, setter + 4))
@@ -79,7 +79,35 @@ def layout(data):
     return cursor, first_section, segments, uuid
 
 
+def text_tail_padding(data):
+    """Return unused file-backed __TEXT space after its final declared section."""
+    cursor = 32
+    for _ in range(struct.unpack_from('<I', data, 16)[0]):
+        command, length = struct.unpack_from('<II', data, cursor)
+        if command == 0x19 and data[cursor+8:cursor+24].split(b'\0')[0] == b'__TEXT':
+            fileoff, filesize = struct.unpack_from('<QQ', data, cursor+40)
+            count = struct.unpack_from('<I', data, cursor+64)[0]
+            if length < 72 or 72 + count*80 > length or fileoff + filesize > len(data):
+                raise ValueError('Invalid executable text section table')
+            section_end = fileoff
+            for index in range(count):
+                section = cursor + 72 + index*80
+                size = struct.unpack_from('<Q', data, section+40)[0]
+                offset = struct.unpack_from('<I', data, section+48)[0]
+                if offset:
+                    if offset < fileoff or offset + size > fileoff + filesize:
+                        raise ValueError('Text section exceeds its file-backed segment')
+                    section_end = max(section_end, offset + size)
+            return section_end, fileoff + filesize
+        cursor += length
+    raise ValueError('Executable text segment absent')
+
+
 def patch_at(data, setter, cave, expected):
+    # The trampoline replays this specific instruction, so accepting a new
+    # profile's arbitrary first word would silently change program behavior.
+    if len(expected) < 4 or expected[:4] != bytes.fromhex('e6031eaa'):
+        raise ValueError('Native setter entry cannot be replayed by this trampoline')
     commands_end, first_section, segments, _ = layout(data)
     text = next(s for s in segments if s[0] == b'__TEXT')
     _, vm, _, fileoff, filesize, protection = text
@@ -89,16 +117,13 @@ def patch_at(data, setter, cave, expected):
         return fileoff + address - vm
     stub = trampoline(cave, setter)
     start, target = offset(setter, len(expected)), offset(cave, len(stub))
-    # A branch reaches +-128 MiB. Where the setter is further than that from the header padding
-    # (Spotify 9.2.2), the trampoline lives in the unused __TEXT space after the last section.
-    from patch_native_trace import text_tail_padding  # imported late: that module imports this one
     tail_start, tail_end = text_tail_padding(data)
-    in_header = commands_end <= target and target + len(stub) <= first_section
-    in_tail = tail_start <= target and target + len(stub) <= tail_end
-    if protection & 5 != 5 or not (in_header or in_tail):
-        raise ValueError('No executable header or tail padding')
+    header_padding = commands_end <= target and target + len(stub) <= first_section
+    tail_padding = tail_start <= target and target + len(stub) <= tail_end
+    if protection & 5 != 5 or not (header_padding or tail_padding):
+        raise ValueError('No executable padding at restriction cave')
     if any(data[target:target+len(stub)]):
-        raise ValueError('Trampoline padding occupied')
+        raise ValueError('Restriction padding occupied')
     if data[start:start+len(expected)] != expected:
         raise ValueError('Native setter bytes differ')
     result = bytearray(data)

@@ -75,7 +75,7 @@ static bool ready(void) {
 }
 
 #if SAP_JAILBREAK
-// Rebind before the host tweak's constructor, matching the IPA's import chain. Preserve
+// Rebind before Vitrine's constructor, matching the IPA's import chain. Preserve
 // any previous import hook as our backend rather than bypassing another tweak.
 extern bool SAPJBRebindImport(const char *,void *,void **);
 bool SAPInstallJailbreakAudioImports(void) {
@@ -274,7 +274,7 @@ SAP_EXPORT OSStatus AudioUnitSetProperty(AudioUnit unit, AudioUnitPropertyID pro
         // rejected that callback even though all import hooks were running.
         bool supportedUnit = description.componentType == kAudioUnitType_FormatConverter
             || (description.componentType == kAudioUnitType_Output && element == 0);
-        if (incoming->inputProc && incoming->inputProc != render && (scope == kAudioUnitScope_Input || scope == kAudioUnitScope_Global) 
+        if (incoming->inputProc && incoming->inputProc != render && (scope == kAudioUnitScope_Input || scope == kAudioUnitScope_Global)
             && described == noErr && supportedUnit) {
             pthread_mutex_lock(&setupLock);
             unsigned index = atomic_load(&contextCount);

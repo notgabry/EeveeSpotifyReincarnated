@@ -758,4 +758,4 @@ if needsLocalSyncOffline || pixieCompanionPresent {
 
 // Pixie (native downloads) is loaded next to Eevee.
 let pixieCompanionPresent: Bool =
-    dlsym(UnsafeMutableRawPointer(bitPattern: -2), "SAPUpdateArtistDownloadsExternal") != nil
+    dlsym(UnsafeMutableRawPointer(bitPattern: -2), "SAPCreateDownloadsSettings") != nil

@@ -5,14 +5,16 @@
 #include <stdint.h>
 
 NSString *EeveePixieStartupSummary(void);
-static BOOL hasFactory,hasReport,imageLoaded;
+static BOOL hasFactory,hasReport,imageLoaded,hasAdmitted,admittedValue;
 static NSString *state,*frameworks;
 static NSUInteger factoryCalls,reportCalls;
 static id factory(void){factoryCalls++;return nil;}
+static bool admitted(void){return admittedValue;}
 static NSDictionary *report(void){reportCalls++;return @{ @"version":@"test-pixie",@"state":state };}
 void *SAPTestDlsym(void *handle,const char *symbol){
     if(!strcmp(symbol,"SAPCreateDownloadsSettings"))return hasFactory?(void *)factory:NULL;
     if(!strcmp(symbol,"SAPStartupReport"))return hasReport?(void *)report:NULL;
+    if(!strcmp(symbol,"SAPRuntimeProfileAdmitted"))return hasAdmitted?(void *)admitted:NULL;
     return NULL;
 }
 uint32_t SAPTestImageCount(void){return imageLoaded?1:0;}
@@ -32,6 +34,10 @@ int main(int argc,const char **argv){@autoreleasepool{
     // The optional module's absence and older loaded companions are not errors.
     expect(NO,@"not bundled");
     hasFactory=YES;expect(NO,@"older companion");
+    // Pixie 1.5: no startup report, its launch check instead.
+    hasAdmitted=YES;admittedValue=YES;expect(NO,@"1.5: admitted");
+    admittedValue=NO;expect(YES,@"not admitted");
+    hasAdmitted=NO;
     hasReport=YES;state=@"complete";expect(NO,@"bootstrap=complete");
     // Every observable incomplete/failed status is explicitly an error.
     for(NSString *value in @[@"not_started",@"initializing",@"native_setup_unavailable",@"unknown"]){state=value;expect(YES,value);}

@@ -1,10 +1,9 @@
 #pragma once
 #import <Foundation/Foundation.h>
 
-NS_ASSUME_NONNULL_BEGIN
-
-// A key of EeveeSpotify.bundle's Localizable.strings, translated as `.localized` translates
-// it in the rest of the mod (Eevee does the lookup). Without Eevee the key comes back.
-NSString *SAPLocalized(NSString *key);
-
-NS_ASSUME_NONNULL_END
+// Pixie's text in Vitrine's app language (Mod Settings > App language). Vitrine's SGL holds the tables,
+// so a string shows translated only once it has a line in tweak/Sources/Core/Languages/. Without Vitrine
+// (the host fixtures) the English comes back. Look a format string up before filling it in.
+NSString *SAPT(NSString *english);
+// The older paired form: the Russian is no longer shown.
+NSString *SAPL(NSString *russian,NSString *english);

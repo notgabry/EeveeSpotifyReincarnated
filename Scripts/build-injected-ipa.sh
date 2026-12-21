@@ -53,26 +53,11 @@ FRAMEWORK_SRC=$(find "$DEB_EXTRACT" -type d -name 'EeveeSwiftProtobuf.framework'
 [ -n "$DYLIB_SRC" ] || { echo "dylib not in deb"; exit 1; }
 
 add_pixie() {
-    # $1 = IPA path (deb-injected). Adds the Pixie companion and verifies it.
-    # Mirrors .github/workflows: Pixie only supports Spotify 9.2.0 and 9.2.2;
-    # for any other version, package the offline lyrics viewer instead.
-    case "$SPOT_VERSION" in
-        9.2.0|9.2.2) ;;
-        *)
-            echo "::warning::Pixie download manager supports Spotify 9.2.0 and 9.2.2 only (this IPA is $SPOT_VERSION); packaging lyrics viewer instead."
-            python3 NativeDownloads/tools/package_lyrics_viewer.py "$1" --output "${1}.lyrics.ipa"
-            mv -f "${1}.lyrics.ipa" "$1"
-            return 0 ;;
-    esac
-    export PIXIE_TARGET="targets/spotify-$SPOT_VERSION.json"
-    python3 NativeDownloads/tools/port/regenerate_headers.py
-    python3 NativeDownloads/tools/validate_eevee_9192.py
+    # $1 = IPA path (deb-injected). Adds Pixie 1.5, built by code shape, and verifies it.
+    # Mirrors .github/workflows.
     PIXIE_OUT="$(dirname "$1")/$(basename "$1").pixie.ipa"
-    # The builder refuses to overwrite, and keeps a .relink-sources sidecar whose
-    # mkdir is not idempotent, so clear both from an earlier run.
     rm -f "$PIXIE_OUT"
-    rm -rf "${PIXIE_OUT%.ipa}.relink-sources"
-    python3 NativeDownloads/tools/build_eevee_9192.py "$1" --eevee-dylib "$DYLIB_SRC" --output "$PIXIE_OUT" >/dev/null
+    python3 NativeDownloads/tools/build_eevee.py "$1" --output "$PIXIE_OUT" >/dev/null
     mv -f "$PIXIE_OUT" "$1"
     unzip -l "$1" | grep 'SpotifyAudioProbe.dylib' >/dev/null || { echo "ERROR: SpotifyAudioProbe.dylib missing from $1"; exit 1; }
 }

@@ -21,8 +21,9 @@ Tweak Theos (Swift + Objective-C, libreria Orion) per Spotify iOS. Le build si f
 - `Sources/EeveeSpotify/` — tweak in Swift (`Tweak.x.swift` è l'avvio, impostazioni in `Settings/`).
 - `Sources/EeveeSpotifyC/` — parte in Objective-C/C, ponti verso Pixie (`PixieArtistDownloads.m`).
 - `Sources/EeveeSpotify/LiquidGlass/` — interfaccia "glass" per iOS 26 (tab bar, mini player, player).
-- `NativeDownloads/` — **Pixie 1.4**, il modulo dei download nativi di Spotify. Funziona solo su
-  Spotify **9.2.0 e 9.2.2** (patch a indirizzi fissi dell'eseguibile).
+- `NativeDownloads/` — **Pixie 1.5** vendorizzato da vitrine (commit `25deb9a6`, GPL-3.0, vedi `SOURCE.md`),
+  costruito "per forma del codice" (senza profilo di indirizzi) da `NativeDownloads/tools/build_eevee.py`.
+  Le uniche modifiche al codice di vitrine sono elencate in cima a `NativeDownloads/SOURCE.md`.
 - `layout/Library/Application Support/EeveeSpotify.bundle/<lingua>.lproj/Localizable.strings` — traduzioni;
   le chiavi mancanti ricadono sull'inglese.
 - `Tests/<Nome>/main.swift` — test senza dipendenze, compilati con `swiftc` nel workflow `builddeb.yml`.
@@ -32,8 +33,11 @@ Tweak Theos (Swift + Objective-C, libreria Orion) per Spotify iOS. Le build si f
 | Workflow | File | Cosa fa |
 |---|---|---|
 | Build rootless + RootHide .debs + Draft Release | `.github/workflows/builddeb.yml` | Compila il tweak dal codice, esegue i test, crea una **release bozza** con i due `.deb` (rootless arm64, RootHide arm64e). |
-| Create IPA Packages | `.github/workflows/build-and-release-yourself.yml` | Prende un'IPA decriptata e un `.deb` (entrambi per URL), inietta il tweak, toglie la Watch app, crea anche la variante `-patched` (zxPluginsInject per il sideload). **Non aggiunge Pixie.** |
-| Pixie 1.4 — Spotify 9.2.0 and 9.2.2 | `.github/workflows/native-downloads.yml` | Controlli su Pixie, parte da sola a ogni push su `Sources/` o `NativeDownloads/`. |
+| Create IPA Packages | `.github/workflows/build-and-release-yourself.yml` | Prende un'IPA decriptata e un `.deb` (entrambi per URL), inietta il tweak, toglie la Watch app, **aggiunge Pixie 1.5** (`build_eevee.py`, report nel log dello step), crea anche la variante `-patched` (zxPluginsInject per il sideload). |
+
+`buildpatched.yml`/`buildnopatch.yml` e gli script locali (`Scripts/build-injected-ipa.sh`, `build-ipa-local.sh`)
+usano lo stesso `build_eevee.py`. Il vecchio `native-downloads.yml` (controlli Pixie 1.4) è stato tolto; i due test
+Pixie rimasti (`NativeLyricsOfflineCache`, `PixieStartupLogging`) girano in `builddeb.yml`.
 
 Flusso completo per un'IPA aggiornata:
 1. Avviare `builddeb.yml` su `Master` (input `tag`, `release_name`, `prerelease`).
@@ -48,6 +52,7 @@ Altri limiti di questa sessione su GitHub: non può eliminare branch remoti (403
 ## Stato attuale
 
 - Spotify usato per le IPA: **9.2.10** (IPA decriptata fornita dal proprietario).
+- Pixie: **1.5** per forma del codice (tappa 1 del piano, non ancora provata sul telefono).
 - Tweak: EeveeSpotify **7.5.1**.
 - Release `v7.5.1-unstream` (prerelease, pubblicata): contiene ancora la vecchia funzione unstream, che è
   stata **tolta** dal codice. Va sostituita con una nuova release quando si rifà il `.deb`.
@@ -66,6 +71,17 @@ Altri limiti di questa sessione su GitHub: non può eliminare branch remoti (403
   l'ordine delle icone alternative. Build verificata: entrambe le IPA senza Watch app.
 
 ## Piano (handoff): portare Pixie 1.5 su 9.2.10 dentro Eevee
+
+**Stato tappa 1 (2026-12-21): codice fatto, da collaudare.** Pixie 1.4 sostituito da 1.5, build per forma nei
+workflow IPA, colla minima: `SAPRewriteOfflineConfig` riesportato (copia customize di Eevee),
+`pixieCompanionPresent` ora guarda `SAPCreateDownloadsSettings` (presente in 1.5), il riepilogo d'avvio di Eevee
+(`EeveePixieStartupSummary`) scrive `Pixie 1.5: admitted` oppure `[ERROR] Pixie 1.5: not admitted ...` da
+`SAPRuntimeProfileAdmitted`. Funzionano già via `dlsym`: riga "Download manager" nelle impostazioni
+(`SAPCreateDownloadsSettings`), log (`EeveePixieLog`). Spenti finché non si fa la tappa 2/3 (i simboli 1.4 non
+esistono in 1.5 e Eevee degrada senza errori): bottone download artista, lettura brani scaricati per i testi
+offline, riga Offline Backup (Eevee non mette ancora l'attributo `offline-backup`), traduzioni di Pixie (1.5 chiede
+`SGL` con il testo inglese, Eevee non lo esporta → testi Pixie in inglese). Sorgente vitrine clonato fuori dal repo
+nella scratchpad della sessione (va ri-clonato in una sessione nuova).
 
 **Obiettivo.** Download nativi di Spotify su **9.2.10** restando su EeveeSpotify. Pixie 1.4 qui va solo su
 9.2.0/9.2.2. Pixie **1.5** (in [vitrine](https://github.com/My-Name-Is-Jeff/vitrine) v1.0.0-beta.24, GPL-3.0,

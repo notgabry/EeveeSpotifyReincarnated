@@ -1,7 +1,4 @@
-#import "SAPLog.h"
-#import "Localization.h"
 #import "JournalPrivate.h"
-#include <float.h>
 
 SAPJournalState SAPJournalStateStorage={.lock=OS_UNFAIR_LOCK_INIT,.journalKey=&SAPJournalStateStorage.journalKey};
 
@@ -68,22 +65,6 @@ void SAPJournalFlushActions(void) {
 }
 
 // --- учёт состояний -------------------------------------------------------
-
-NSMutableDictionary *SAPJournalEntityFor(NSString *uri) {
-    NSMutableDictionary *entry=SAPJournalStateStorage.entities[uri];
-    if(!entry) {
-        if(SAPJournalStateStorage.entities.count>=maximumEntities) {
-            NSString *oldest=nil;double oldestAt=DBL_MAX;
-            for(NSString *key in SAPJournalStateStorage.entities) {
-                double at=[SAPJournalStateStorage.entities[key][@"updated_at"] doubleValue];
-                if(!oldest || at<oldestAt){oldest=key;oldestAt=at;}
-            }
-            if(oldest)[SAPJournalStateStorage.entities removeObjectForKey:oldest];
-        }
-        entry=[NSMutableDictionary dictionary];SAPJournalStateStorage.entities[uri]=entry;
-    }
-    entry[@"updated_at"]=stamp(rightNow());return entry;
-}
 
 SAPTrack *SAPJournalRecordFor(NSString *uri) { // вызывать под stateLock
     SAPTrack *record = SAPJournalStateStorage.tracks[uri];
@@ -173,10 +154,10 @@ void SAPJournalApplyState(NSString *uri, NSUInteger state, NSUInteger videoState
             SAPJournalItemStateName(record->state), (unsigned long)previous, (unsigned long)progress, source ?: @""];
     }
     os_unfair_lock_unlock(&SAPJournalStateStorage.lock);
-    if (logLine) { SAPJournalWriterWrite(@"state", logLine); }
+    if (logLine) { NSLog(@"[SpotifyAudioProbe] state %@", logLine); SAPJournalWriterWrite(@"state", logLine); }
     if(changed && state==3 && record->nativeError)
         SAPJournalWriterLog(@"recovered",@"%@ downloaded after previous native error %@; historical error does not override current state",uri,record->nativeError[@"name"]);
-    if (errorLine) { SAPJournalWriterWrite(@"failed", errorLine); }
+    if (errorLine) { NSLog(@"[SpotifyAudioProbe] FAILED %@", errorLine); SAPJournalWriterWrite(@"failed", errorLine); }
     if (progressLine) SAPJournalWriterWrite(@"progress", progressLine);
     if(logLine && record->uiStatus>=0)
         SAPJournalWriterLog(@"compare",@"%@ wire=%@ icon=%@ legacy=%@",shortIdentifier(uri),SAPJournalItemStateName(state),
@@ -297,7 +278,7 @@ void SAPJournalNoteEntityReset(NSString *entity) {
         [SAPJournalStateStorage.entityEvents addObject:@{@"entity": copied, @"action": @"reset", @"at": stamp(rightNow()) ?: @0}];
         trimEvents(SAPJournalStateStorage.entityEvents, maximumEvents);
         os_unfair_lock_unlock(&SAPJournalStateStorage.lock);
-        SAPLog(@"[Pixie] offline reset requested for %@", copied);
+        NSLog(@"[SpotifyAudioProbe] offline reset requested for %@", copied);
         SAPJournalWriterLog(@"entity", @"reset %@", copied);
     });
 }
@@ -320,13 +301,17 @@ void SAPJournalNoteEntityRequest(NSString *entity, NSArray *trackURLs) {
             if (!record->entity) record->entity = copiedEntity;
             if (!record->requestedAt) record->requestedAt = moment;
         }
-        NSMutableDictionary *entry = SAPJournalEntityFor(copiedEntity);
+        NSMutableDictionary *entry = SAPJournalStateStorage.entities[copiedEntity];
+        if (!entry) {
+            if (SAPJournalStateStorage.entities.count >= maximumEntities) [SAPJournalStateStorage.entities removeAllObjects];
+            entry = [NSMutableDictionary dictionary]; SAPJournalStateStorage.entities[copiedEntity] = entry;
+        }
         entry[@"uri"] = copiedEntity; entry[@"requested_at"] = stamp(moment);
         entry[@"requested_tracks"] = @(uris.count);
         [SAPJournalStateStorage.entityEvents addObject:@{@"entity": copiedEntity, @"action": @"download", @"tracks": @(uris.count), @"at": stamp(moment) ?: @0}];
         trimEvents(SAPJournalStateStorage.entityEvents, maximumEvents);
         os_unfair_lock_unlock(&SAPJournalStateStorage.lock);
-        SAPLog(@"[Pixie] offline download requested for %@ with %lu tracks", copiedEntity, (unsigned long)uris.count);
+        NSLog(@"[SpotifyAudioProbe] offline download requested for %@ with %lu tracks", copiedEntity, (unsigned long)uris.count);
         SAPJournalWriterLog(@"entity", @"download %@ tracks=%lu", copiedEntity, (unsigned long)uris.count);
         SAPJournalBeginSession(@"entity_download", copiedEntity);
     });
@@ -354,7 +339,7 @@ static void resetJournalState(void) {
         SAPJournalStateStorage.session = nil; SAPJournalStateStorage.pollTicks = 0;SAPJournalStateStorage.lastQuotaSample=0; SAPJournalStopPolling(); SAPJournalCancelLifetimes();[SAPJournalStateStorage.reconciliationTimes removeAllObjects];
         SAPPlayerTraceReset();
         if(SAPTraceIsActive())SAPPlayerTraceSetActive(YES);
-        SAPLog(@"[Pixie] journal reset");
+        if(SAPDiagnosticsEnabled())NSLog(@"[SpotifyAudioProbe] journal reset");
         SAPJournalWriterWrite(@"reset", @"journal cleared by user");
 }
 void SAPJournalReset(void) {SAPJournalOnQueue(^{resetJournalState();});}
@@ -482,7 +467,9 @@ NSDictionary *SAPJournalReport(void) {
         @"unanswered_calls": [SAPJournalStateStorage.unanswered copy], @"outstanding_calls": [[SAPJournalStateStorage.outstanding allKeys] copy],
         @"log_file": @"SpotifyAudioProbeJournal.log",
         @"tracks": list,
-        @"note": SAPLocalized(@"offline_core_errors_contain_no_uri")
+        @"note": SAPL(@"Error ядра офлайна не содержит URI (Error{code} — analysis/offline-esperanto-service.md), "
+                 @"поэтому ошибка привязывается к треку по времени и помечается как correlated.",
+                 @"Offline core errors contain no URI (Error{code}; see analysis/offline-esperanto-service.md), so errors are associated with tracks by timestamp and marked as correlated.")
     };
     os_unfair_lock_unlock(&SAPJournalStateStorage.lock);
     return report;

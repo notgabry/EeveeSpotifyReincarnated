@@ -8,10 +8,7 @@
 #include <stdatomic.h>
 
 #ifdef SAP_TESTING
-#ifndef SAP_TEST_SERVICE_TIMEOUT_SECONDS
-#define SAP_TEST_SERVICE_TIMEOUT_SECONDS .04
-#endif
-static const double serviceTimeoutSeconds=SAP_TEST_SERVICE_TIMEOUT_SECONDS,streamFirstResponseTimeoutSeconds=.12;
+static const double serviceTimeoutSeconds=.04,streamFirstResponseTimeoutSeconds=.12;
 #else
 static const double serviceTimeoutSeconds=8,streamFirstResponseTimeoutSeconds=8;
 #endif
@@ -58,7 +55,8 @@ static NSMutableSet<SAPReadOnlyStream *> *readOnlyStreams;
 
 static BOOL supportedReadOnlyStream(NSString *serviceName, NSString *method) {
     return [serviceName isEqual:SAPOfflineService] &&
-        ([method isEqual:@"SubscribeContexts"] || [method isEqual:@"SubscribeContextsProgress"] || [method isEqual:@"SubscribeItems"]);
+        ([method isEqual:@"SubscribeContexts"] || [method isEqual:@"SubscribeContextsProgress"] || [method isEqual:@"SubscribeItems"] ||
+         [method isEqual:@"SubscribeOfflinePlaybackStatus"]);
 }
 
 static void noteStream(SAPReadOnlyStream *stream,NSString *stage,NSString *reason) {

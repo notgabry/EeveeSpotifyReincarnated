@@ -102,6 +102,8 @@ jobs:
             -o "$RUNNER_TEMP/hook-source-audit-tests"
           "$RUNNER_TEMP/hook-source-audit-tests"
           python3 Tests/ResolveConfigurationSnapshot/test.py
+          python3 Tests/NativeLyricsOfflineCache/test.py
+          swift Tests/PixieStartupLogging/main.swift
 
       - name: Build ${{ matrix.label }} .deb
         env:

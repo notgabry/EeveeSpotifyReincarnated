@@ -139,6 +139,17 @@ jobs:
           zip -qry "$(basename "$OUT_IPA")" Payload
           rm -rf Payload
 
+      - name: Add Pixie 1.5 download manager (by code shape)
+        run: |
+          # Pixie 1.5 (vitrine) built without an address profile: each patch is found by its code shape and
+          # skipped with a warning when it is not. The companion checks the executable at launch.
+          PIXIE_OUT="$RUNNER_TEMP/pixie/$(basename "$OUT_IPA")"
+          mkdir -p "$(dirname "$PIXIE_OUT")"
+          python3 NativeDownloads/tools/build_eevee.py "$OUT_IPA" --output "$PIXIE_OUT" | tee "$RUNNER_TEMP/pixie-report.json"
+          mv -f "$PIXIE_OUT" "$OUT_IPA"
+          unzip -l "$OUT_IPA" | grep -q 'Frameworks/SpotifyAudioProbe.dylib' \
+              || { echo "::error::SpotifyAudioProbe.dylib missing from IPA"; exit 1; }
+
       - name: Stage alternate app icons
         run: |
           chmod +x Tools/alt-icons.sh

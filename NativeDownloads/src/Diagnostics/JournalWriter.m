@@ -1,4 +1,3 @@
-#import "SAPLog.h"
 #import "JournalStorage.h"
 #import "Diagnostics.h"
 #include <stdio.h>
@@ -51,12 +50,8 @@ void SAPJournalWriterClose(BOOL resetCounters) {
 }
 
 void SAPJournalWriterWrite(NSString *kind, NSString *detail) { // только на очереди журнала
-    if (!detail.length) return;
-    SAPLog(@"[Pixie] %@ %@", kind ?: @"", detail);
-#ifndef SAP_TESTING
-    return; // Eevee's debug log is the only journal file.
-#endif
     if(!SAPDiagnosticsEnabled())return;
+    if (!detail.length) return;
     if (!logClock) {
         logClock = [NSDateFormatter new];
         logClock.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
@@ -86,9 +81,9 @@ void SAPJournalWriterWrite(NSString *kind, NSString *detail) { // только �
 }
 void SAPJournalWriterLog(NSString *kind, NSString *format, ...) NS_FORMAT_FUNCTION(2, 3);
 void SAPJournalWriterLog(NSString *kind, NSString *format, ...) {
+    if(!SAPDiagnosticsEnabled())return;
     va_list arguments; va_start(arguments, format);
     NSString *detail = [[NSString alloc] initWithFormat:format arguments:arguments];
     va_end(arguments);
     SAPJournalWriterWrite(kind, detail);
 }
-

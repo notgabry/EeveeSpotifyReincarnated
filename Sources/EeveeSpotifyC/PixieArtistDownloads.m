@@ -40,6 +40,9 @@ NSString *EeveePixieStartupSummary(void) {
         if(!factory)return [NSString stringWithFormat:@"[ERROR] Pixie %@: settings entry point missing",version];
         return [NSString stringWithFormat:@"%@Pixie %@: bootstrap=%@",[state isEqual:@"complete"]?@"":@"[ERROR] ",version,state];
     }
+    // Pixie 1.5 has no startup report; its launch check says whether it runs on this Spotify executable.
+    bool (*admitted)(void)=dlsym(RTLD_DEFAULT,"SAPRuntimeProfileAdmitted");
+    if(factory && admitted)return admitted()?@"Pixie 1.5: admitted":@"[ERROR] Pixie 1.5: not admitted on this Spotify executable";
     if(factory)return @"Pixie loaded: bootstrap status unavailable (older companion)";
     for(uint32_t i=0;i<_dyld_image_count();i++) {
         const char *name=_dyld_get_image_name(i);

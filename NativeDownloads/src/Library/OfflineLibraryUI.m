@@ -1,4 +1,3 @@
-#import "Localization.h"
 #import "OfflineLibraryUI.h"
 #import "OfflineLibraryCatalog.h"
 #import "OfflineLibraryExport.h"
@@ -14,24 +13,23 @@
 #import "../UI/ArtistDownloadComponents.h"
 #import "../UI/ArtistListAppearance.h"
 #import "PixiePageController.h"
+#import "Localization.h"
+#import "PixieFeedback.h"
 #import <QuartzCore/QuartzCore.h>
 
-static NSString * const SAPOfflineUnknownArtist = @"unknown_artist";
+static NSString * const SAPOfflineUnknownArtist = @"Unknown artist";
+#ifdef SAP_TESTING
+// The refresh fixture runs this file's state methods on the host without Vitrine's tables or haptics.
+static NSString *SAPT(NSString *english) {return english;}
+static void SAPPlayResultFeedback(BOOL failure) {}
+#endif
 static NSString * const SAPOfflineUnknownAlbum = @"Unknown album";
 static NSString *SAPOfflineString(id value, NSString *fallback) {
     return [value isKindOfClass:NSString.class] && [value length] ? value : fallback;
 }
-// The delete worker keeps a long note per track. The dialog shows one short reason per kind of outcome,
-// with a count; the per-track notes stay in the diagnostics trace.
-static NSString *SAPRemovalReason(NSString *detail) {
-    NSString *text=detail.lowercaseString;
-    if([text containsString:@"unselected"]||[text containsString:@"membership"]||([text containsString:@"policy"]&&[text containsString:@"preserved"])||
-       [text containsString:@"album was preserved"]||[text containsString:@"album as saved"])
-        return SAPLocalized(@"also_in_a_downloaded_playlist_or");
-    if([text containsString:@"could not be read"])return SAPLocalized(@"spotify_s_current_state_could_not");
-    if([text containsString:@"saved-library removal"])return SAPLocalized(@"spotify_did_not_confirm_the_library");
-    if([text containsString:@"still reports a download"])return SAPLocalized(@"spotify_still_reports_the_download");
-    return SAPLocalized(@"spotify_did_not_confirm_the_removal");
+// The unknown names double as grouping keys, so they are translated only when shown.
+static NSString *SAPOfflineShownName(NSString *name) {
+    return [name isEqual:SAPOfflineUnknownArtist] || [name isEqual:SAPOfflineUnknownAlbum] ? SAPT(name) : name;
 }
 static NSString *SAPOfflineArtistKey(NSDictionary *row) {
     NSString *uri = SAPOfflineString(row[@"artist_uri"], @"");
@@ -43,6 +41,18 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
 }
 
 @class SAPOfflineLibraryController,SAPOfflineArtworkCell;
+// Delete and export fall back to the URI when a track has no name; never show one.
+static NSString *SAPOfflineTrackName(id name) {
+    NSString *text=SAPOfflineString(name,@"");
+    return text.length && ![text hasPrefix:@"spotify:"] ? text : SAPT(@"Unknown track");
+}
+// Category names double as section keys, so they are translated only when shown.
+static NSString *SAPOfflineShownCategory(NSString *category) {
+    return [@[@"Albums",@"EPs",@"Singles",@"Compilations"]containsObject:category] ? SAPT(category) : category;
+}
+static NSString *SAPOfflineTrackCount(NSUInteger count) {
+    return count==1 ? SAPT(@"1 track") : [NSString stringWithFormat:SAPT(@"%lu tracks"),(unsigned long)count];
+}
 @interface SAPOfflineLibraryState : NSObject <UIDocumentPickerDelegate>
 @property(nonatomic,weak) SAPOfflineLibraryController *root;
 @property(nonatomic) BOOL originalToolbarHidden;
@@ -54,6 +64,7 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
 @property(nonatomic,copy) dispatch_block_t catalogCancel;
 @property(nonatomic,strong) NSProgress *exportProgress;
 @property(nonatomic,strong) NSProgress *deleteProgress;
+@property(nonatomic,copy) NSDictionary *deleteEvent;
 @property(nonatomic,strong) NSURL *pendingPackage;
 @property(nonatomic,strong) SAPOfflineLibraryProgress *progressModel;
 @property(nonatomic,copy) NSArray<NSDictionary *> *pendingFailures;
@@ -64,7 +75,7 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
 @property(nonatomic) NSUInteger catalogGeneration;
 - (void)load;
 - (void)refresh;
-- (void)exportRows:(NSArray<NSDictionary *> *)rows save:(BOOL)save;
+- (void)beginExport:(NSArray<NSDictionary *> *)rows zip:(BOOL)zip save:(BOOL)save;
 - (void)appendExportRows:(NSArray<NSDictionary *> *)rows;
 - (void)deleteRows:(NSArray<NSDictionary *> *)rows;
 - (void)cancelWork;
@@ -86,6 +97,7 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
 @property(nonatomic,copy) NSArray<NSDictionary *> *releaseSections;
 @property(nonatomic,strong) UIBarButtonItem *selectButton,*exportButton;
 @property(nonatomic,strong) UIBarButtonItem *deleteButton;
+@property(nonatomic,strong) UIMenu *exportMenu;
 @property(nonatomic,strong) UIView *loadingBackground;
 @property(nonatomic,strong) UIToolbar *exportToolbar;
 @property(nonatomic,strong) NSLayoutConstraint *exportToolbarBottom;
@@ -98,7 +110,9 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
 @property(nonatomic,strong) UIProgressView *progressBar;
 @property(nonatomic,weak) SAPOfflineLibraryProgress *displayedProgressModel;
 @property(nonatomic,strong) UIButton *progressAction,*progressShareAction;
-@property(nonatomic,strong) NSLayoutConstraint *progressActionHeight,*progressTitleTrailing;
+@property(nonatomic,strong) UIStackView *progressButtons;
+@property(nonatomic,copy) NSString *progressMeasureKey;
+@property(nonatomic) CGFloat progressHeight;
 @property(nonatomic,strong) UILabel *loadingLabel;
 @property(nonatomic,strong) UIActivityIndicatorView *loadingSpinner;
 @property(nonatomic,strong) UITableViewDiffableDataSource<NSString *,NSString *> *catalogDataSource;
@@ -118,7 +132,6 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
 - (void)configureCell:(SAPArtistReleaseCell *)cell atIndexPath:(NSIndexPath *)path;
 - (void)configureIndicator:(SAPOfflineArtworkCell *)cell rows:(NSArray<NSDictionary *> *)rows;
 - (NSArray<NSDictionary *> *)buildReleaseSections;
-- (void)refreshCatalogProgressHeader;
 @end
 
 @interface SAPOfflineArtworkCell : SAPArtistReleaseCell
@@ -144,19 +157,18 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     if (self.catalogCancel) { self.catalogCancel(); self.catalogCancel = nil; }
     NSUInteger generation = ++self.catalogGeneration;
     SAPOfflineLibraryController *root=self.root;
-    root.title=SAPLocalized(@"downloaded_tracks");
+    root.title=SAPT(@"Downloaded tracks");
     __weak typeof(self) weakSelf = self;
     self.catalogCancel = SAPFetchOfflineLibrary(^(NSUInteger done, NSUInteger total) {
         SAPOfflineLibraryState *self = weakSelf; if (!self || self.dismissed || generation != self.catalogGeneration) return;
-        self.loadCompleted=done;self.loadTotal=total;if(!self.tracks)[self.root updateLoading];else [self.root refreshCatalogProgressHeader];
+        self.loadCompleted=done;self.loadTotal=total;if(!self.tracks)[self.root updateLoading];
     }, ^(NSArray<NSDictionary *> *tracks, NSString *error) {
         SAPOfflineLibraryState *self = weakSelf; if (!self || self.dismissed || generation != self.catalogGeneration) return;
         self.catalogCancel = nil;
-        [self.root refreshCatalogProgressHeader];
-        self.root.title=SAPLocalized(@"downloaded_tracks");
+        self.root.title=SAPT(@"Downloaded tracks");
         if (!tracks) {
             [self refresh];
-            [self showMessage:SAPLocalized(@"couldn_t_load_downloads") detail:error ?: SAPLocalized(@"the_native_offline_catalog_is_unavailable")];
+            [self showMessage:SAPT(@"Couldn’t load your downloaded tracks.") detail:nil];
             return;
         }
         BOOL changed=![self.tracks isEqualToArray:tracks];
@@ -167,9 +179,9 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
         [self.selectedURIs intersectSet:available];
         if(self.selecting)for(NSDictionary *row in tracks)if([self.selectedArtistKeys containsObject:SAPOfflineArtistKey(row)])[self.selectedURIs addObject:row[@"uri"]];
         if(changed)[self refresh];else{[self.root updateLoading];[self refreshSelection];}
-        if (error.length) [self showMessage:SAPLocalized(@"some_track_details_are_unavailable") detail:error];
+        if (error.length) [self showMessage:SAPT(@"Some track details couldn’t be loaded.") detail:nil];
     });
-    [root updateLoading];[root refreshCatalogProgressHeader];
+    [root updateLoading];
 }
 - (void)refresh {
     NSMutableDictionary *byURI=NSMutableDictionary.dictionary,*byArtist=NSMutableDictionary.dictionary;
@@ -198,7 +210,7 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
                 page.scope=scope;
                 if(page.level==1){page.releaseSections=[page buildReleaseSections];if(artist)page.pageTitle=artist[@"name"];}
                 else if(scope.count)page.pageTitle=scope.firstObject[@"album_name"];
-                if(page.pageTitle.length)page.title=page.pageTitle;
+                if(page.pageTitle.length)page.title=SAPOfflineShownName(page.pageTitle);
             }
             if(page.isViewLoaded){[page applyCatalogSnapshot];[page updateLoading];[page updateToolbar];}
         }
@@ -216,21 +228,20 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
                 if(path.row>=0&&(NSUInteger)path.row<page.scope.count)[page configureIndicator:(id)[page.tableView cellForRowAtIndexPath:path] rows:@[page.scope[path.row]]];
         }
 }
+// A failure with nothing to choose: a banner, not an alert. `detail` is a second sentence, already in the app language.
 - (void)showMessage:(NSString *)title detail:(NSString *)detail {
     if(self.dismissed || !self.navigation.topViewController.viewIfLoaded.window)return;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:detail ? SAPLocalized(detail) : nil preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"ok") style:UIAlertActionStyleDefault handler:nil]];
-    [self.navigation.topViewController presentViewController:alert animated:YES completion:nil];
+    SAPShowBanner(detail.length?[NSString stringWithFormat:@"%@ %@",title,detail]:title,YES);
 }
 // After a deletion Spotify keeps the files of removed downloads in its cache. The button runs Spotify's
 // own "Clear cache" (Storage.DeleteUnlockedItems); downloads that are still active are never touched.
-- (void)showDeleted:(NSString *)title detail:(NSString *)detail offerCacheClear:(BOOL)offer {
-    if(!offer){[self showMessage:title detail:detail];return;}
+// This offer is the only way into it, so choosing the button is the confirmation.
+- (void)showDeleted:(NSString *)title detail:(NSString *)detail {
     if(self.dismissed || !self.navigation.topViewController.viewIfLoaded.window)return;
-    UIAlertController *alert=[UIAlertController alertControllerWithTitle:title message:detail ? SAPLocalized(detail) : nil preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:title message:detail preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf=self;
-    [alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"not_now") style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"clear_spotify_cache") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){[weakSelf clearSpotifyCache];}]];
+    [alert addAction:[UIAlertAction actionWithTitle:SAPT(@"Not now") style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:SAPT(@"Clear Spotify cache") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){[weakSelf clearSpotifyCache];}]];
     alert.preferredAction=alert.actions.lastObject;
     [self.navigation.topViewController presentViewController:alert animated:YES completion:nil];
 }
@@ -238,10 +249,11 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     __weak typeof(self) weakSelf=self;
     SAPClearSpotifyCache(^(NSDictionary *result,NSString *error){
         SAPOfflineLibraryState *self=weakSelf;if(!self||self.dismissed)return;
-        if(error.length){[self showMessage:SAPLocalized(@"couldn_t_clear_cache") detail:error];return;}
+        if(error.length){[self showMessage:SAPT(@"Couldn’t clear Spotify’s cache.") detail:SAPT(error)];return;}
         unsigned long long freed=[result[@"freed_bytes"]unsignedLongLongValue];
-        NSString *detail=result[@"freed_bytes"]?(freed?[NSString stringWithFormat:SAPLocalized(@"freed"),[NSByteCountFormatter stringFromByteCount:(long long)freed countStyle:NSByteCountFormatterCountStyleFile]]:SAPLocalized(@"nothing_more_to_clear")):SAPLocalized(@"spotify_cleared_its_cache");
-        [self showMessage:SAPLocalized(@"cache_cleared") detail:detail];
+        NSString *text=!result[@"freed_bytes"]?SAPT(@"Cleared Spotify’s cache."):!freed?SAPT(@"Spotify’s cache was already clear."):
+            [NSString stringWithFormat:SAPT(@"Cleared Spotify’s cache and freed %@."),[NSByteCountFormatter stringFromByteCount:(long long)freed countStyle:NSByteCountFormatterCountStyleFile]];
+        SAPShowBanner(text,NO);
     });
 }
 - (void)cancelWork {
@@ -251,23 +263,6 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     if (self.exportProgress && !self.exportProgress.finished) [self.exportProgress cancel];
     [self.deleteProgress cancel];
     [self releasePendingPackage];
-}
-- (void)exportRows:(NSArray<NSDictionary *> *)rows save:(BOOL)save {
-    if (!rows.count || self.deleteProgress) return;
-    if(self.exportProgress){[self appendExportRows:rows];return;}
-    if(rows.count==1){[self beginExport:rows zip:NO save:save];return;}
-    UIAlertController *choice = [UIAlertController alertControllerWithTitle:save ? SAPLocalized(@"save_downloads") : SAPLocalized(@"share_downloads") message:SAPLocalized(@"choose_how_to_package_the_selected") preferredStyle:UIAlertControllerStyleActionSheet];
-    __weak typeof(self) weakSelf = self;__weak UIAlertController *weakChoice=choice;
-    for (NSNumber *zip in @[@NO, @YES]) {
-        NSString *title = zip.boolValue ? SAPLocalized(@"zip_archive") : SAPLocalized(@"folder");
-        [choice addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-            dispatch_block_t begin=^{[weakSelf beginExport:rows zip:zip.boolValue save:save];};
-            if(weakChoice.presentingViewController)[weakChoice dismissViewControllerAnimated:YES completion:begin];else begin();
-        }]];
-    }
-    [choice addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"cancel") style:UIAlertActionStyleCancel handler:nil]];
-    choice.popoverPresentationController.barButtonItem = ((SAPOfflineLibraryController *)self.navigation.topViewController).exportButton;
-    [self.navigation.topViewController presentViewController:choice animated:YES completion:nil];
 }
 - (void)appendExportRows:(NSArray<NSDictionary *> *)rows {
     if(self.dismissed || self.exportCancelled || !self.exportProgress || self.deleteProgress || self.pendingPackage)return;
@@ -295,8 +290,8 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
         SAPOfflineLibraryState *self=weakSelf;if(!self){if(package)SAPReleaseOfflineLibraryPackage(package);return;}
         self.exportProgress=nil;
         if(self.exportCancelled || self.dismissed){if(package)SAPReleaseOfflineLibraryPackage(package);self.exportCancelled=NO;[self refreshProgress];return;}
-        if(!package){[self refreshProgress];[self showMessage:SAPLocalized(@"export_failed") detail:error?:SAPLocalized(@"no_files_could_be_prepared")];return;}
-        self.pendingPackage=package;self.pendingFailures=failures;[self refreshProgress];
+        if(!package){[self refreshProgress];[self showMessage:SAPT(@"Export failed.") detail:SAPT(error.length?error:@"No files could be prepared.")];return;}
+        self.pendingPackage=package;self.pendingFailures=failures;[self refreshProgress];SAPPlayResultFeedback(failures.count>0);
         if(!self.navigation.topViewController.presentedViewController)[self reviewPackage];
     });
     [self refreshProgress];
@@ -307,14 +302,16 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     if(self.pendingFailures.count) {
         NSMutableArray *names=NSMutableArray.array;
         for(NSDictionary *failure in [self.pendingFailures subarrayWithRange:NSMakeRange(0,MIN((NSUInteger)5,self.pendingFailures.count))])
-            [names addObject:SAPOfflineString(failure[@"name"],SAPOfflineString(failure[@"uri"],SAPLocalized(@"track")))];
-        NSString *detail=[NSString stringWithFormat:SAPLocalized(@"item_s_could_not_be_exported"),(unsigned long)self.pendingFailures.count,[names componentsJoinedByString:@", "],self.pendingFailures.count>5?@", …":@""];
-        UIAlertController *summary=[UIAlertController alertControllerWithTitle:SAPLocalized(@"partial_export") message:detail ? SAPLocalized(detail) : nil preferredStyle:UIAlertControllerStyleAlert];__weak UIAlertController *weakSummary=summary;
-        [summary addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"continue") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a){
+            [names addObject:SAPOfflineTrackName(failure[@"name"])];
+        NSUInteger count=self.pendingFailures.count;
+        NSString *title=count==1?SAPT(@"1 track couldn’t be exported"):[NSString stringWithFormat:SAPT(@"%lu tracks couldn’t be exported"),(unsigned long)count];
+        NSString *detail=[NSString stringWithFormat:@"%@%@\n\n%@",[names componentsJoinedByString:@", "],count>5?@", …":@"",SAPT(@"Continue with the other tracks?")];
+        UIAlertController *summary=[UIAlertController alertControllerWithTitle:title message:detail preferredStyle:UIAlertControllerStyleAlert];__weak UIAlertController *weakSummary=summary;
+        [summary addAction:[UIAlertAction actionWithTitle:SAPT(@"Continue") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a){
             dispatch_block_t deliver=^{self.pendingFailures=nil;[self deliverPackage:package save:self.pendingSave];};
             if(weakSummary.presentingViewController)[weakSummary dismissViewControllerAnimated:YES completion:deliver];else deliver();
         }]];
-        [summary addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"cancel") style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *a){[self releasePendingPackage];}]];
+        [summary addAction:[UIAlertAction actionWithTitle:SAPT(@"Cancel") style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *a){[self releasePendingPackage];}]];
         [self.navigation.topViewController presentViewController:summary animated:YES completion:nil];
     }else[self deliverPackage:package save:self.pendingSave];
 }
@@ -344,39 +341,41 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     // A scan started before deletion must not restore removed rows.
     self.catalogGeneration++;
     if(self.catalogCancel){self.catalogCancel();self.catalogCancel=nil;}
-    NSArray *selection=[rows copy];__weak typeof(self) weakSelf=self;
-    self.deleteProgress=SAPDeleteOfflineLibrarySelection(selection,^(__unused NSDictionary *event){
-        SAPOfflineLibraryState *self=weakSelf;if(self&&!self.dismissed)[self refreshProgress];
+    NSArray *selection=[rows copy];__weak typeof(self) weakSelf=self;self.deleteEvent=nil;
+    self.deleteProgress=SAPDeleteOfflineLibrarySelection(selection,^(NSDictionary *event){
+        SAPOfflineLibraryState *self=weakSelf;if(!self||self.dismissed)return;
+        self.deleteEvent=event;[self refreshProgress];
     },^(NSArray<NSDictionary *> *results,NSString *error){
-        SAPOfflineLibraryState *self=weakSelf;if(!self)return;self.deleteProgress=nil;if(self.dismissed)return;
+        SAPOfflineLibraryState *self=weakSelf;if(!self)return;self.deleteProgress=nil;self.deleteEvent=nil;if(self.dismissed)return;
         if([error isEqual:SAPOfflineLibraryDeleteBusyError]) {
             // Nothing was sent to Spotify and nothing changed: keep the list and selection for a retry.
             [self refreshProgress];
-            [self showMessage:SAPLocalized(@"still_downloading") detail:SAPLocalized(@"this_album_is_still_downloading_wait")];
+            [self showMessage:SAPT(@"Some of these tracks are still downloading.") detail:SAPT(@"Wait for the download to finish, or cancel it, then try again.")];
             return;
         }
-        NSUInteger offline=0,library=0;NSMutableArray *reasons=NSMutableArray.array;NSMutableDictionary *reasonCounts=NSMutableDictionary.dictionary;
+        // The results' detail is for the trace. The user gets counts and one reason per kind of track kept.
+        NSUInteger deleted=0,held=0,unconfirmed=0;
         for(NSDictionary *result in results) {
-            BOOL local=[result[@"offline_removed"]isEqual:@YES],saved=[result[@"library_removed"]isEqual:@YES];offline+=local;library+=saved;
-            if(!local||!saved) {
-                NSString *reason=SAPRemovalReason(SAPOfflineString(result[@"detail"],@""));
-                if(!reasonCounts[reason])[reasons addObject:reason];
-                reasonCounts[reason]=@([reasonCounts[reason]unsignedIntegerValue]+1);
-            }
+            if([result[@"offline_removed"]isEqual:@YES])deleted++;else if([result[@"held_by_collection"]isEqual:@YES])held++;else unconfirmed++;
         }
         self.tracks=SAPOfflineLibraryRemainingTracks(self.tracks,selection,results);SAPUpdateOfflineLibraryCachedTracks(self.tracks);self.artists=[SAPOfflineLibraryController artistRowsForTracks:self.tracks];
         self.selecting=NO;[self.selectedURIs removeAllObjects];[self.selectedArtistKeys removeAllObjects];[self refresh];
-        BOOL complete=offline==selection.count&&library==selection.count&&!error.length;
-        if(complete){[self showDeleted:SAPLocalized(@"deleted") detail:SAPLocalized(@"clear_spotify_s_cache_to_fully") offerCacheClear:YES];return;}
-        NSString *message=[NSString stringWithFormat:SAPLocalized(@"removed_from_the_library_removed_offline"),(unsigned long)library,(unsigned long)selection.count,(unsigned long)offline,(unsigned long)selection.count];
-        if(reasons.count==1)message=[message stringByAppendingFormat:@"\n\n%@",[NSString stringWithFormat:SAPLocalized(@"not_removed"),reasons[0]]];
-        else if(reasons.count) {
-            message=[message stringByAppendingFormat:@"\n\n%@",SAPLocalized(@"not_removed_2")];
-            for(NSString *reason in reasons)message=[message stringByAppendingFormat:@"\n%@",[NSString stringWithFormat:SAPLocalized(@"tracks_6"),reasonCounts[reason],reason]];
+        NSString *cache=SAPT(@"Spotify keeps their files in its cache until you clear it.");
+        if(deleted==selection.count&&!error.length){
+            [self showDeleted:deleted==1?SAPT(@"1 track deleted"):[NSString stringWithFormat:SAPT(@"%lu tracks deleted"),(unsigned long)deleted] detail:cache];return;
         }
-        // The generic "did not confirm" error repeats what the reasons above already say.
-        if(error.length&&![error isEqualToString:SAPLocalized(@"spotify_did_not_confirm_removal_of_every")])message=[message stringByAppendingFormat:@"\n\n%@",error];
-        [self showDeleted:SAPLocalized(@"removal_incomplete") detail:message offerCacheClear:offline>0];
+        NSString *title=[NSString stringWithFormat:SAPT(@"Deleted %lu of %lu tracks"),(unsigned long)deleted,(unsigned long)selection.count];
+        NSMutableArray *reasons=NSMutableArray.array;
+        if(held)[reasons addObject:held==1?SAPT(@"1 track was kept because its album or playlist download also has tracks you didn’t select."):
+            [NSString stringWithFormat:SAPT(@"%lu tracks were kept because their album or playlist download also has tracks you didn’t select."),(unsigned long)held]];
+        // A failure before Spotify was asked returns no results: every selected track counts as not removed.
+        if(selection.count>deleted+held+unconfirmed)unconfirmed=selection.count-deleted-held;
+        if(unconfirmed)[reasons addObject:unconfirmed==1?SAPT(@"Spotify didn’t confirm that 1 track was removed."):
+            [NSString stringWithFormat:SAPT(@"Spotify didn’t confirm that %lu tracks were removed."),(unsigned long)unconfirmed]];
+        // Nothing left Spotify's downloads, so there is no cache to clear: a banner with the first reason (it shows 3 lines).
+        if(!deleted){[self showMessage:SAPT(@"No tracks were deleted.") detail:reasons.firstObject];return;}
+        [reasons addObject:cache];
+        [self showDeleted:title detail:[reasons componentsJoinedByString:@" "]];
     });
     [self refreshProgress];
 }
@@ -387,11 +386,11 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     NSMutableDictionary<NSString *, NSMutableArray *> *groups = NSMutableDictionary.dictionary;
     for (NSDictionary *row in tracks) { NSString *key = SAPOfflineArtistKey(row); if (!groups[key]) groups[key] = NSMutableArray.array; [groups[key] addObject:row]; }
     NSMutableArray *result = NSMutableArray.array;
-    for (NSString *key in [[groups allKeys] sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) { return [SAPOfflineString(groups[a].firstObject[@"artist_name"], SAPLocalized(SAPOfflineUnknownArtist)) localizedCaseInsensitiveCompare:SAPOfflineString(groups[b].firstObject[@"artist_name"], SAPLocalized(SAPOfflineUnknownArtist))]; }]) {
+    for (NSString *key in [[groups allKeys] sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) { return [SAPOfflineString(groups[a].firstObject[@"artist_name"], SAPOfflineUnknownArtist) localizedCaseInsensitiveCompare:SAPOfflineString(groups[b].firstObject[@"artist_name"], SAPOfflineUnknownArtist)]; }]) {
         NSDictionary *first = groups[key].firstObject;
         NSString *artistCover = @"";
         for (NSDictionary *row in groups[key]) { NSString *candidate = SAPOfflineString(row[@"artist_cover_url"], @""); if (candidate.length) { artistCover = candidate; break; } }
-        [result addObject:@{@"key":key,@"name":SAPOfflineString(first[@"artist_name"], SAPLocalized(SAPOfflineUnknownArtist)),@"artist_cover_url":artistCover,@"tracks":[groups[key] copy]}];
+        [result addObject:@{@"key":key,@"name":SAPOfflineString(first[@"artist_name"], SAPOfflineUnknownArtist),@"artist_cover_url":artistCover,@"tracks":[groups[key] copy]}];
     }
     return result;
 }
@@ -399,7 +398,7 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSMutableArray *> *> *categories = NSMutableDictionary.dictionary;
     NSMutableDictionary<NSString *, NSMutableDictionary *> *releaseByKey = NSMutableDictionary.dictionary;
     for (NSDictionary *row in self.scope) {
-        NSString *category = SAPOfflineString(row[@"category"], @"albums"), *key = SAPOfflineReleaseKey(row);
+        NSString *category = SAPOfflineString(row[@"category"], @"Albums"), *key = SAPOfflineReleaseKey(row);
         if (!categories[category]) categories[category] = NSMutableDictionary.dictionary;
         if (!categories[category][key]) {
             categories[category][key] = NSMutableArray.array;
@@ -421,7 +420,7 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
         }
     }
     NSDictionary *categoryGroups = [categories copy];
-    NSArray *preferred = @[@"albums", @"eps", @"singles", @"compilations"];
+    NSArray *preferred = @[@"Albums", @"EPs", @"Singles", @"Compilations"];
     NSMutableArray *categoryNames = NSMutableArray.array;
     for (NSString *category in preferred) if (categoryGroups[category]) [categoryNames addObject:category];
     NSMutableSet *other = [NSMutableSet setWithArray:categoryGroups.allKeys]; [other minusSet:[NSSet setWithArray:categoryNames]];
@@ -459,9 +458,10 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     [self.loadingBackground addSubview:loading];
     [NSLayoutConstraint activateConstraints:@[[loading.centerXAnchor constraintEqualToAnchor:self.loadingBackground.centerXAnchor],[loading.centerYAnchor constraintEqualToAnchor:self.loadingBackground.centerYAnchor],[loading.widthAnchor constraintEqualToAnchor:self.loadingBackground.widthAnchor constant:-48],[self.loadingLabel.widthAnchor constraintEqualToAnchor:loading.widthAnchor]]];
     self.navigationItem.largeTitleDisplayMode=UINavigationItemLargeTitleDisplayModeNever;
-    self.selectButton=[[UIBarButtonItem alloc]initWithTitle:SAPLocalized(@"select_3") style:UIBarButtonItemStylePlain target:self action:@selector(toggleSelection)];self.selectButton.tintColor=UIColor.whiteColor;
-    self.exportButton=[[UIBarButtonItem alloc]initWithTitle:SAPLocalized(@"export_selected") style:UIBarButtonItemStylePlain target:self action:@selector(exportSelection)];self.exportButton.tintColor=UIColor.whiteColor;
-    self.deleteButton=[[UIBarButtonItem alloc]initWithTitle:SAPLocalized(@"delete_selected") style:UIBarButtonItemStylePlain target:self action:@selector(deleteSelection)];self.deleteButton.tintColor=UIColor.systemRedColor;
+    self.selectButton=[[UIBarButtonItem alloc]initWithTitle:SAPT(@"Select") style:UIBarButtonItemStylePlain target:self action:@selector(toggleSelection)];self.selectButton.tintColor=UIColor.whiteColor;
+    self.exportButton=[[UIBarButtonItem alloc]initWithTitle:SAPT(@"Export") style:UIBarButtonItemStylePlain target:self action:nil];self.exportButton.tintColor=UIColor.whiteColor;
+    self.exportMenu=[self buildExportMenu];
+    self.deleteButton=[[UIBarButtonItem alloc]initWithTitle:SAPT(@"Delete") style:UIBarButtonItemStylePlain target:self action:@selector(deleteSelection)];self.deleteButton.tintColor=UIColor.systemRedColor;
     if(self.level==0) {
         UIBarButtonItem *refresh=[[UIBarButtonItem alloc]initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refreshCatalog)];refresh.tintColor=UIColor.whiteColor;
         self.navigationItem.rightBarButtonItems=@[self.selectButton,refresh];
@@ -553,13 +553,26 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
 - (void)updateLoading {
     if(!self.loadingLabel)return;
     BOOL empty=self.level==0 && !self.state.tracks.count;
+    BOOL loading=empty && !self.state.tracks && self.state.catalogCancel!=nil;
+    NSString *title=nil,*detail=nil;
+    if(loading){title=SAPT(@"Loading downloaded tracks…");if(self.state.loadTotal)detail=[NSString stringWithFormat:SAPT(@"%lu of %lu"),(unsigned long)self.state.loadCompleted,(unsigned long)self.state.loadTotal];}
+    else if(empty && self.state.tracks){title=SAPT(@"No downloaded tracks");detail=SAPT(@"Tracks you download in Spotify show up here, sorted by artist and album. To add some, download an album or a playlist in Spotify.");}
+    else if(empty)title=SAPT(@"Tap Refresh to load your downloaded tracks.");
+    self.loadingLabel.text=detail?[NSString stringWithFormat:@"%@\n%@",title,detail]:title;
     self.loadingLabel.hidden=!empty;
-    if(empty) {
-        BOOL loading=!self.state.tracks && self.state.catalogCancel!=nil;
-        if(loading)self.loadingLabel.text=self.state.loadTotal?[NSString stringWithFormat:SAPLocalized(@"loading_downloaded_tracks"),(unsigned long)self.state.loadCompleted,(unsigned long)self.state.loadTotal]:SAPLocalized(@"loading_downloaded_tracks_2");
-        else self.loadingLabel.text=self.state.tracks?SAPLocalized(@"no_downloaded_tracks"):SAPLocalized(@"tap_refresh_to_load_downloaded_tracks");
-        if(loading)[self.loadingSpinner startAnimating];else[self.loadingSpinner stopAnimating];
-    }else[self.loadingSpinner stopAnimating];
+    if(loading)[self.loadingSpinner startAnimating];else[self.loadingSpinner stopAnimating];
+#ifndef SAP_TESTING
+    if(@available(iOS 17.0,*)) {
+        UIContentUnavailableConfiguration *state=nil;
+        if(empty) {
+            state=loading?UIContentUnavailableConfiguration.loadingConfiguration:UIContentUnavailableConfiguration.emptyConfiguration;
+            state.text=title;state.secondaryText=detail;
+            if(!loading)state.image=[UIImage systemImageNamed:@"arrow.down.circle"];
+        }
+        self.contentUnavailableConfiguration=state;
+        self.loadingLabel.hidden=YES;[self.loadingSpinner stopAnimating];
+    }
+#endif
 }
 - (void)toggleSelection {
     if(self.state.deleteProgress)return;
@@ -582,11 +595,16 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     return newRows;
 }
 - (void)updateToolbar {
-    self.selectButton.title=self.state.selecting?SAPLocalized(@"cancel"):SAPLocalized(@"select_3");self.selectButton.enabled=!self.state.deleteProgress&&(self.scope?:self.state.tracks).count>0;
+    self.selectButton.title=self.state.selecting?SAPT(@"Cancel"):SAPT(@"Select");self.selectButton.enabled=!self.state.deleteProgress&&(self.scope?:self.state.tracks).count>0;
     NSUInteger count=[self newExportRows].count;BOOL appending=self.state.exportProgress!=nil;
-    self.exportButton.title=[NSString stringWithFormat:@"%@ · %lu",appending?SAPLocalized(@"add_to_export"):SAPLocalized(@"export_selected"),(unsigned long)count];
+    self.exportButton.title=[NSString stringWithFormat:@"%@ · %lu",appending?SAPT(@"Add to export"):SAPT(@"Export"),(unsigned long)count];
+    // A running export takes more tracks on a plain tap; otherwise the tap opens the destination and format menu.
+    UIMenu *menu=appending?nil:self.exportMenu;
+    if(self.exportButton.menu!=menu)self.exportButton.menu=menu;
+    // Outside the check: a page opened during an export starts with no menu, and still needs the action.
+    self.exportButton.target=appending?self:nil;self.exportButton.action=appending?@selector(exportSelection):NULL;
     self.exportButton.enabled=count>0 && !self.state.exportCancelled && !self.state.deleteProgress;
-    self.deleteButton.title=self.state.deleteProgress?SAPLocalized(@"deleting"):SAPLocalized(@"delete_selected");self.deleteButton.enabled=count>0&&!self.state.exportProgress&&!self.state.deleteProgress;
+    self.deleteButton.title=self.state.deleteProgress?SAPT(@"Deleting…"):SAPT(@"Delete");self.deleteButton.enabled=count>0&&!self.state.exportProgress&&!self.state.deleteProgress;
     if(self.exportToolbar.items.firstObject!=self.deleteButton)self.exportToolbar.items=@[self.deleteButton,[UIBarButtonItem flexibleSpaceItem],self.exportButton];
     [self updateBottomControls];[self updateProgressPanel];
 }
@@ -605,7 +623,7 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     CGFloat clearance=[self.bottomChrome coverageInView:host]+12;
     if(visible && fabs(self.exportToolbarBottom.constant+clearance)>.5) {
         self.exportToolbarBottom.constant=-clearance;
-        // Player layout events occur inside the host tweak's own animation transaction.
+        // Player layout events occur inside Vitrine's own animation transaction.
         // Laying out here joins that transaction, rather than starting a timer.
         [host layoutIfNeeded];
     }
@@ -635,7 +653,8 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
 - (void)updateProgressPanel {
     if(self.updatingProgressPanel || !self.isViewLoaded || !self.view.window || self.navigationController.topViewController!=self)return;
     self.updatingProgressPanel=YES;
-    NSDictionary *snapshot=[self.state.progressModel snapshotForTracks:self.level==0?nil:self.scope];BOOL visible=[snapshot[@"visible"]boolValue];
+    NSDictionary *snapshot=[self.state.progressModel snapshotForTracks:self.level==0?nil:self.scope];
+    BOOL deleting=self.state.deleteProgress!=nil,visible=deleting||[snapshot[@"visible"]boolValue];
     if(!visible) {
         self.displayedProgressModel=nil;
         if(self.progressHeader && self.tableView.tableHeaderView==self.progressHeader)self.tableView.tableHeaderView=nil;
@@ -653,68 +672,75 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
             label.translatesAutoresizingMaskIntoConstraints=NO;[label setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
         }
         self.progressBar=[[UIProgressView alloc]initWithProgressViewStyle:UIProgressViewStyleDefault];self.progressBar.progressTintColor=UIColor.systemGreenColor;self.progressBar.translatesAutoresizingMaskIntoConstraints=NO;
-        self.progressAction=[UIButton buttonWithType:UIButtonTypeSystem];self.progressAction.translatesAutoresizingMaskIntoConstraints=NO;
+        // The buttons take their size from their titles at the reader's text size; the title label gives way.
         UIButtonConfiguration *button=[UIButtonConfiguration filledButtonConfiguration];button.buttonSize=UIButtonConfigurationSizeSmall;button.baseForegroundColor=UIColor.whiteColor;button.baseBackgroundColor=UIColor.systemGray4Color;button.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
-        button.contentInsets=NSDirectionalEdgeInsetsMake(5,10,5,10);
-        button.titleLineBreakMode=NSLineBreakByTruncatingTail;
-        button.titleTextAttributesTransformer=^NSDictionary *(NSDictionary *attributes){NSMutableDictionary *result=[attributes mutableCopy];result[NSFontAttributeName]=[UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];return result;};
-        self.progressAction.configuration=button;[self.progressAction addTarget:self action:@selector(progressActionTapped) forControlEvents:UIControlEventTouchUpInside];
-        self.progressAction.titleLabel.numberOfLines=1;self.progressAction.titleLabel.adjustsFontSizeToFitWidth=YES;self.progressAction.titleLabel.minimumScaleFactor=0.6;
-        self.progressShareAction=[UIButton buttonWithType:UIButtonTypeSystem];self.progressShareAction.translatesAutoresizingMaskIntoConstraints=NO;self.progressShareAction.configuration=[button copy];
-        self.progressShareAction.titleLabel.numberOfLines=1;self.progressShareAction.titleLabel.adjustsFontSizeToFitWidth=YES;self.progressShareAction.titleLabel.minimumScaleFactor=0.6;
-        [self.progressShareAction setTitle:SAPLocalized(@"share") forState:UIControlStateNormal];[self.progressShareAction addTarget:self action:@selector(progressShareTapped) forControlEvents:UIControlEventTouchUpInside];
-        self.progressActionHeight=[self.progressAction.heightAnchor constraintEqualToConstant:30];
-        self.progressTitleTrailing=[self.progressTitle.trailingAnchor constraintEqualToAnchor:self.progressAction.leadingAnchor constant:-12];
+        self.progressAction=[UIButton buttonWithConfiguration:button primaryAction:nil];[self.progressAction addTarget:self action:@selector(progressActionTapped) forControlEvents:UIControlEventTouchUpInside];
+        self.progressShareAction=[UIButton buttonWithConfiguration:[button copy] primaryAction:nil];[self.progressShareAction addTarget:self action:@selector(progressShareTapped) forControlEvents:UIControlEventTouchUpInside];
+        [self.progressShareAction setTitle:SAPT(@"Share") forState:UIControlStateNormal];
+        self.progressButtons=[[UIStackView alloc]initWithArrangedSubviews:@[self.progressShareAction,self.progressAction]];
+        self.progressButtons.axis=UILayoutConstraintAxisHorizontal;self.progressButtons.spacing=8;self.progressButtons.alignment=UIStackViewAlignmentCenter;self.progressButtons.translatesAutoresizingMaskIntoConstraints=NO;
+        [self.progressButtons setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [self.progressButtons setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
         [self.progressHeader addSubview:self.progressPanel];
-        for(UIView *child in @[self.progressTitle,self.progressDetail,self.progressBar,self.progressAction,self.progressShareAction])[self.progressPanel addSubview:child];
+        for(UIView *child in @[self.progressTitle,self.progressDetail,self.progressBar,self.progressButtons])[self.progressPanel addSubview:child];
         [NSLayoutConstraint activateConstraints:@[
             [self.progressPanel.leadingAnchor constraintEqualToAnchor:self.progressHeader.layoutMarginsGuide.leadingAnchor],
             [self.progressPanel.trailingAnchor constraintEqualToAnchor:self.progressHeader.layoutMarginsGuide.trailingAnchor],
             [self.progressPanel.topAnchor constraintEqualToAnchor:self.progressHeader.topAnchor constant:8],
             [self.progressPanel.bottomAnchor constraintEqualToAnchor:self.progressHeader.bottomAnchor constant:-8],
-            [self.progressAction.topAnchor constraintEqualToAnchor:self.progressPanel.topAnchor constant:10],
-            [self.progressAction.trailingAnchor constraintEqualToAnchor:self.progressPanel.trailingAnchor constant:-14],
-            [self.progressAction.widthAnchor constraintEqualToConstant:76],
-            self.progressActionHeight,
-            [self.progressShareAction.trailingAnchor constraintEqualToAnchor:self.progressAction.leadingAnchor constant:-8],
-            [self.progressShareAction.topAnchor constraintEqualToAnchor:self.progressAction.topAnchor],
-            [self.progressShareAction.widthAnchor constraintEqualToAnchor:self.progressAction.widthAnchor],
-            [self.progressShareAction.heightAnchor constraintEqualToAnchor:self.progressAction.heightAnchor],
+            [self.progressButtons.topAnchor constraintEqualToAnchor:self.progressPanel.topAnchor constant:10],
+            [self.progressButtons.trailingAnchor constraintEqualToAnchor:self.progressPanel.trailingAnchor constant:-14],
             [self.progressTitle.leadingAnchor constraintEqualToAnchor:self.progressPanel.leadingAnchor constant:16],
-            self.progressTitleTrailing,
-            [self.progressTitle.centerYAnchor constraintEqualToAnchor:self.progressAction.centerYAnchor],
+            [self.progressTitle.trailingAnchor constraintLessThanOrEqualToAnchor:self.progressButtons.leadingAnchor constant:-12],
+            [self.progressTitle.centerYAnchor constraintEqualToAnchor:self.progressButtons.centerYAnchor],
+            [self.progressTitle.topAnchor constraintGreaterThanOrEqualToAnchor:self.progressPanel.topAnchor constant:10],
             [self.progressDetail.leadingAnchor constraintEqualToAnchor:self.progressPanel.leadingAnchor constant:16],
             [self.progressDetail.trailingAnchor constraintEqualToAnchor:self.progressPanel.trailingAnchor constant:-16],
-            [self.progressDetail.topAnchor constraintEqualToAnchor:self.progressAction.bottomAnchor constant:8],
+            [self.progressDetail.topAnchor constraintGreaterThanOrEqualToAnchor:self.progressButtons.bottomAnchor constant:8],
+            [self.progressDetail.topAnchor constraintGreaterThanOrEqualToAnchor:self.progressTitle.bottomAnchor constant:8],
             [self.progressBar.leadingAnchor constraintEqualToAnchor:self.progressPanel.leadingAnchor constant:16],
             [self.progressBar.trailingAnchor constraintEqualToAnchor:self.progressPanel.trailingAnchor constant:-16],
             [self.progressBar.topAnchor constraintEqualToAnchor:self.progressDetail.bottomAnchor constant:10],
             [self.progressBar.heightAnchor constraintEqualToConstant:4],
             [self.progressBar.bottomAnchor constraintEqualToAnchor:self.progressPanel.bottomAnchor constant:-14]]];
+        // The detail sits as high as the taller of the title and the buttons allow.
+        NSLayoutConstraint *detailTop=[self.progressDetail.topAnchor constraintEqualToAnchor:self.progressButtons.bottomAnchor constant:8];detailTop.priority=UILayoutPriorityDefaultLow;detailTop.active=YES;
     }
-    NSString *phase=snapshot[@"phase"];NSUInteger done=[snapshot[@"completed"]unsignedIntegerValue],total=[snapshot[@"total"]unsignedIntegerValue],failed=[snapshot[@"failed"]unsignedIntegerValue];
-    NSString *title;
-    if([phase isEqual:@"packaging"])title=[NSString stringWithFormat:SAPLocalized(@"packaging_selection"),[snapshot[@"fraction"]doubleValue]*100];
-    else if([phase isEqual:@"ready"])title=SAPLocalized(@"files_ready");
-    else if([phase isEqual:@"cancelled"])title=SAPLocalized(@"export_cancelled");
-    else if([phase isEqual:@"failed"])title=SAPLocalized(@"export_failed");
-    else title=[NSString stringWithFormat:SAPLocalized(@"preparing_files"),(unsigned long)done,(unsigned long)total];
-    NSString *detail=snapshot[@"message"];
-    if(![phase isEqual:@"preparing"])detail=[NSString stringWithFormat:SAPLocalized(@"files_processed"),(unsigned long)done,(unsigned long)total,detail];
-    self.progressTitle.text=title;self.progressDetail.text=failed?[NSString stringWithFormat:SAPLocalized(@"failed_2"),(unsigned long)failed,detail]:detail;
-    float fraction=[snapshot[@"fraction"]floatValue];
-    BOOL animate=self.displayedProgressModel==self.state.progressModel && self.progressBar.window!=nil &&
+    NSString *title,*detail;float fraction;SAPOfflineLibraryProgress *model=deleting?nil:self.state.progressModel;
+    if(deleting) {
+        // Deletion reports each track it removes from downloads; checking and verifying have no count.
+        NSDictionary *event=self.state.deleteEvent;NSString *phase=event[@"phase"];NSUInteger index=[event[@"completed"]unsignedIntegerValue],total=[event[@"total"]unsignedIntegerValue];
+        BOOL removing=[phase isEqual:@"removing"]&&total;
+        title=removing?[NSString stringWithFormat:SAPT(@"Deleting %lu of %lu"),(unsigned long)MIN(index+1,total),(unsigned long)total]:SAPT(@"Deleting…");
+        detail=removing?SAPOfflineTrackName(event[@"name"]):[phase isEqual:@"verifying"]?SAPT(@"Checking that Spotify removed them…"):SAPT(@"Checking your downloads…");
+        fraction=removing?(float)index/total:[phase isEqual:@"verifying"]?1:0;
+    }else {
+        NSString *phase=snapshot[@"phase"];NSUInteger done=[snapshot[@"completed"]unsignedIntegerValue],total=[snapshot[@"total"]unsignedIntegerValue],failed=[snapshot[@"failed"]unsignedIntegerValue];
+        if([phase isEqual:@"packaging"])title=[NSString stringWithFormat:SAPT(@"Packaging selection · %.0f%%"),[snapshot[@"fraction"]doubleValue]*100];
+        else if([phase isEqual:@"ready"])title=SAPT(@"Files ready");
+        else if([phase isEqual:@"cancelled"])title=SAPT(@"Export cancelled");
+        else if([phase isEqual:@"failed"])title=SAPT(@"Export failed");
+        else title=[NSString stringWithFormat:SAPT(@"Preparing files · %lu of %lu"),(unsigned long)done,(unsigned long)total];
+        // The progress messages are fixed English sentences, a track name, or the converting count.
+        NSUInteger converting=[snapshot[@"converting"]unsignedIntegerValue];
+        detail=converting?[NSString stringWithFormat:SAPT(@"Converting to M4A · %lu active"),(unsigned long)converting]:[snapshot[@"message_is_name"]boolValue]?snapshot[@"message"]:SAPT(snapshot[@"message"]);
+        if(![phase isEqual:@"preparing"])detail=[NSString stringWithFormat:SAPT(@"%lu of %lu files processed · %@"),(unsigned long)done,(unsigned long)total,detail];
+        if(failed)detail=[NSString stringWithFormat:SAPT(@"%lu failed · %@"),(unsigned long)failed,detail];
+        fraction=[snapshot[@"fraction"]floatValue];
+    }
+    self.progressTitle.text=title;self.progressDetail.text=detail.length?detail:@" ";
+    BOOL animate=self.displayedProgressModel==model && self.progressBar.window!=nil &&
         fraction>self.progressBar.progress && !UIAccessibilityIsReduceMotionEnabled();
     // Equal targets arrive with status-only updates: leave the running UIKit
     // animation alone. A new operation always establishes its own initial value.
-    if(self.displayedProgressModel!=self.state.progressModel || fraction!=self.progressBar.progress || UIAccessibilityIsReduceMotionEnabled())
+    if(self.displayedProgressModel!=model || fraction!=self.progressBar.progress || UIAccessibilityIsReduceMotionEnabled())
         [self.progressBar setProgress:fraction animated:animate];
-    self.displayedProgressModel=self.state.progressModel;
+    self.displayedProgressModel=model;
     BOOL shareReady=!self.state.exportProgress&&self.state.pendingPackage!=nil;
-    self.progressShareAction.hidden=!shareReady;
-    CGFloat titleTrailing=shareReady?-96:-12;if(fabs(self.progressTitleTrailing.constant-titleTrailing)>.5)self.progressTitleTrailing.constant=titleTrailing;
-    [self.progressAction setTitle:self.state.exportProgress?SAPLocalized(@"cancel"):SAPLocalized(@"done") forState:UIControlStateNormal];
-    self.progressAction.enabled=!self.state.deleteProgress;self.progressShareAction.enabled=!self.state.deleteProgress;
+    if(self.progressShareAction.hidden==shareReady)self.progressShareAction.hidden=!shareReady;
+    [self.progressAction setTitle:self.state.exportProgress?SAPT(@"Cancel"):SAPT(@"Done") forState:UIControlStateNormal];
+    // Deletion can't be stopped from here: its buttons step aside but keep the panel's height.
+    self.progressButtons.alpha=deleting?0:1;self.progressButtons.userInteractionEnabled=!deleting;self.progressButtons.accessibilityElementsHidden=deleting;
     [self layoutProgressPanel:YES];
     self.updatingProgressPanel=NO;
 }
@@ -723,10 +749,14 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     CGFloat width=self.tableView.bounds.size.width;UIEdgeInsets margins=self.tableView.layoutMargins;
     UIEdgeInsets headerMargins=UIEdgeInsetsMake(0,MAX(16,margins.left),0,MAX(16,margins.right));
     if(!UIEdgeInsetsEqualToEdgeInsets(headerMargins,self.progressHeader.layoutMargins))self.progressHeader.layoutMargins=headerMargins;
-    // Fixed one-line rows: progress messages never participate in header sizing.
-    CGFloat actionHeight=ceil(MAX(30,MAX(self.progressTitle.font.lineHeight,[UIFont preferredFontForTextStyle:UIFontTextStyleCaption1].lineHeight+10)));
-    if(fabs(self.progressActionHeight.constant-actionHeight)>.5)self.progressActionHeight.constant=actionHeight;
-    CGFloat height=16+10+actionHeight+8+ceil(self.progressDetail.font.lineHeight)+10+4+14;
+    // One-line labels: the height follows the width, the text size and the buttons, never the progress text.
+    // Measured only when one of those changes, since this also runs on every layout pass while scrolling.
+    NSString *key=[NSString stringWithFormat:@"%.1f|%@|%d",width,self.traitCollection.preferredContentSizeCategory,self.progressShareAction.hidden];
+    if(![key isEqual:self.progressMeasureKey]) {
+        self.progressMeasureKey=key;
+        self.progressHeight=ceil([self.progressHeader systemLayoutSizeFittingSize:CGSizeMake(width,0) withHorizontalFittingPriority:UILayoutPriorityRequired verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height);
+    }
+    CGFloat height=self.progressHeight;
     CGSize size=CGSizeMake(width,height);BOOL resized=!CGSizeEqualToSize(self.progressHeader.bounds.size,size);
     if(resized)self.progressHeader.frame=(CGRect){CGPointZero,size};
     if(self.tableView.tableHeaderView!=self.progressHeader || resized)self.tableView.tableHeaderView=self.progressHeader;
@@ -739,25 +769,37 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     [self updateToolbar];
 }
 - (void)exportSelection {
-    NSArray *rows=[self newExportRows];if(!rows.count)return;
-    if(self.state.exportProgress){[self.state appendExportRows:rows];return;}
-    UIAlertController *choice=[UIAlertController alertControllerWithTitle:SAPLocalized(@"export_selected") message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    __weak typeof(self) weakSelf=self;__weak UIAlertController *weakChoice=choice;
-    for(NSNumber *save in @[@NO,@YES]) {
-        [choice addAction:[UIAlertAction actionWithTitle:save.boolValue?SAPLocalized(@"save_to_files"):SAPLocalized(@"share") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){
-            [weakSelf afterDialog:weakChoice perform:^{[weakSelf.state exportRows:rows save:save.boolValue];}];
-        }]];
-    }
-    [choice addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"cancel") style:UIAlertActionStyleCancel handler:nil]];
-    choice.popoverPresentationController.barButtonItem=self.exportButton;[self presentViewController:choice animated:YES completion:nil];
+    NSArray *rows=[self newExportRows];if(rows.count && self.state.exportProgress)[self.state appendExportRows:rows];
+}
+// Built when it opens, so a single track skips the ZIP or folder choice.
+- (UIMenu *)buildExportMenu {
+    __weak typeof(self) weakSelf=self;
+    UIDeferredMenuElement *items=[UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
+        SAPOfflineLibraryController *self=weakSelf;NSMutableArray *menus=NSMutableArray.array;
+        BOOL single=[self newExportRows].count==1;
+        for(NSNumber *save in @[@NO,@YES]) {
+            NSString *title=save.boolValue?SAPT(@"Save to Files"):SAPT(@"Share");UIImage *image=[UIImage systemImageNamed:save.boolValue?@"folder":@"square.and.arrow.up"];
+            if(single){[menus addObject:[UIAction actionWithTitle:title image:image identifier:nil handler:^(__unused UIAction *action){[weakSelf exportZip:NO save:save.boolValue];}]];continue;}
+            NSMutableArray *formats=NSMutableArray.array;
+            for(NSNumber *zip in @[@NO,@YES])[formats addObject:[UIAction actionWithTitle:zip.boolValue?SAPT(@"ZIP archive"):SAPT(@"Folder") image:[UIImage systemImageNamed:zip.boolValue?@"doc.zipper":@"folder"] identifier:nil handler:^(__unused UIAction *action){[weakSelf exportZip:zip.boolValue save:save.boolValue];}]];
+            [menus addObject:[UIMenu menuWithTitle:title image:image identifier:nil options:0 children:formats]];
+        }
+        completion(menus);
+    }];
+    return [UIMenu menuWithChildren:@[items]];
+}
+- (void)exportZip:(BOOL)zip save:(BOOL)save {
+    NSArray *rows=[self newExportRows];if(!rows.count || self.state.exportProgress || self.state.deleteProgress)return;
+    [self.state beginExport:rows zip:zip && rows.count>1 save:save];
 }
 - (void)deleteSelection {
     NSArray *rows=[self selectedRows];if(!rows.count||self.state.exportProgress||self.state.deleteProgress)return;
-    NSString *title=[NSString stringWithFormat:SAPLocalized(@"delete_selected_tracks"),(unsigned long)rows.count];
-    UIAlertController *confirm=[UIAlertController alertControllerWithTitle:title message:SAPLocalized(@"remove_these_tracks_from_spotify_s") preferredStyle:UIAlertControllerStyleAlert];
+    NSString *title=rows.count==1?SAPT(@"Delete 1 track?"):[NSString stringWithFormat:SAPT(@"Delete %lu tracks?"),(unsigned long)rows.count];
+    NSString *message=[@[SAPT(@"They are removed from your downloads on this device. Your Library stays as it is."),SAPT(@"Albums and playlists that also have tracks you didn’t select are kept."),SAPT(@"Files you saved outside Spotify stay.")]componentsJoinedByString:@" "];
+    UIAlertController *confirm=[UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf=self;__weak UIAlertController *weakConfirm=confirm;
-    [confirm addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"delete") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action){[weakSelf afterDialog:weakConfirm perform:^{[weakSelf.state deleteRows:rows];}];}]];
-    [confirm addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [confirm addAction:[UIAlertAction actionWithTitle:SAPT(@"Delete") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action){[weakSelf afterDialog:weakConfirm perform:^{[weakSelf.state deleteRows:rows];}];}]];
+    [confirm addAction:[UIAlertAction actionWithTitle:SAPT(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:confirm animated:YES completion:nil];
 }
 - (void)afterDialog:(UIAlertController *)dialog perform:(dispatch_block_t)action {
@@ -781,32 +823,14 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     if(self.level!=1)return self.scope?:self.state.tracks;
     NSMutableArray *rows=NSMutableArray.array;for(NSDictionary *release in self.releaseSections[section][@"releases"])[rows addObjectsFromArray:release[@"tracks"]];return rows;
 }
-// "Loading X/Y" to the right of the Artists title while the catalog refreshes. Only the label is touched, so
-// the header keeps its height and nothing next to it moves: the digits have a fixed width, the change is not
-// animated, and when loading ends the label just hides.
-- (void)applyCatalogProgress:(SAPArtistCategoryHeader *)header {
-    BOOL loading=self.level==0 && self.state.catalogCancel!=nil && self.state.tracks.count>0 && self.state.loadTotal>0;
-    NSString *text=loading?[NSString stringWithFormat:SAPLocalized(@"loading"),(unsigned long)MIN(self.state.loadCompleted,self.state.loadTotal),(unsigned long)self.state.loadTotal]:nil;
-    UILabel *label=header.catalogProgressLabel;
-    [UIView performWithoutAnimation:^{
-        label.font=[UIFont monospacedDigitSystemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote].pointSize weight:UIFontWeightRegular];
-        if(![label.text?:@"" isEqual:text?:@""])label.text=text;
-        if(label.hidden==loading)label.hidden=!loading;
-    }];
-}
-- (void)refreshCatalogProgressHeader {
-    if(!self.isViewLoaded||self.level!=0)return;
-    SAPArtistCategoryHeader *header=(id)[self.tableView headerViewForSection:0];
-    if([header isKindOfClass:SAPArtistCategoryHeader.class])[self applyCatalogProgress:header];
-}
 - (void)configureHeader:(SAPArtistCategoryHeader *)header section:(NSInteger)section {
-    NSString *title=self.level==0?SAPLocalized(@"artists"):self.level==1?SAPLocalized(self.releaseSections[section][@"category"]):SAPLocalized(@"tracks_5");
+    NSString *title=self.level==0?SAPT(@"Artists"):self.level==1?SAPOfflineShownCategory(self.releaseSections[section][@"category"]):SAPT(@"Tracks");
     header.categoryTitle.text=[NSString stringWithFormat:@"%@ (%ld)",title,(long)[self tableView:self.tableView numberOfRowsInSection:section]];
-    [self applyCatalogProgress:header];header.selectionButton.hidden=!self.state.selecting;header.selectionButton.tag=section;
+    header.catalogProgressLabel.hidden=YES;header.selectionButton.hidden=!self.state.selecting;header.selectionButton.tag=section;
     NSArray *rows=[self rowsInSection:section];header.selectionButton.selected=rows.count>0 && SAPOfflineLibrarySelection(rows,self.state.selectedURIs,YES).count==rows.count;
     [header.selectionButton removeTarget:self action:@selector(toggleSection:) forControlEvents:UIControlEventTouchUpInside];
     [header.selectionButton addTarget:self action:@selector(toggleSection:) forControlEvents:UIControlEventTouchUpInside];
-    header.selectionButton.accessibilityLabel=[SAPLocalized(@"select_2") stringByAppendingString:title];
+    header.selectionButton.accessibilityLabel=[NSString stringWithFormat:SAPT(@"Select all %@"),title];
 }
 - (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
     SAPArtistCategoryHeader *header=(id)[tableView dequeueReusableHeaderFooterViewWithIdentifier:@"OfflineCategory"];
@@ -829,10 +853,10 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     SAPOfflineArtworkCell *cell=(id)base;if(![cell isKindOfClass:SAPOfflineArtworkCell.class])return;
     NSDictionary *item=self.catalogItems[identifier];if(!item)return;
     NSArray *rows;BOOL artist=self.level==0;NSString *title,*subtitle,*url,*identity;
-    if(artist){rows=item[@"tracks"];title=item[@"name"];subtitle=[NSString stringWithFormat:SAPLocalized(@"tracks"),(unsigned long)rows.count];url=item[@"artist_cover_url"];identity=item[@"key"];}
-    else if(self.level==1){rows=item[@"tracks"];title=item[@"name"];NSDictionary *first=rows.firstObject;NSString *year=[first[@"year"]integerValue]?[first[@"year"]stringValue]:nil;
-        subtitle=[NSString stringWithFormat:SAPLocalized(@"tracks_3"),year?:@"",year?@" · ":@"",self.catalogCategories[identifier],(unsigned long)rows.count];url=item[@"cover_url"];identity=item[@"key"];}
-    else {rows=@[item];title=SAPOfflineString(item[@"name"],SAPLocalized(@"unknown_track"));subtitle=SAPOfflineString(item[@"artist_name"],SAPOfflineUnknownArtist);url=item[@"cover_url"];identity=item[@"uri"];}
+    if(artist){rows=item[@"tracks"];title=SAPOfflineShownName(item[@"name"]);subtitle=SAPOfflineTrackCount(rows.count);url=item[@"artist_cover_url"];identity=item[@"key"];}
+    else if(self.level==1){rows=item[@"tracks"];title=SAPOfflineShownName(item[@"name"]);NSDictionary *first=rows.firstObject;NSString *year=[first[@"year"]integerValue]?[first[@"year"]stringValue]:nil;
+        subtitle=[NSString stringWithFormat:@"%@%@%@ · %@",year?:@"",year?@" · ":@"",SAPReleaseKindTitle(self.catalogCategories[identifier]),SAPOfflineTrackCount(rows.count)];url=item[@"cover_url"];identity=item[@"key"];}
+    else {rows=@[item];title=SAPOfflineTrackName(item[@"name"]);subtitle=SAPOfflineShownName(SAPOfflineString(item[@"artist_name"],SAPOfflineUnknownArtist));url=item[@"cover_url"];identity=item[@"uri"];}
     UIListContentConfiguration *old=(id)cell.contentConfiguration;
     BOOL same=[cell.imageIdentity isEqual:identity] && [cell.artworkURL?:@"" isEqual:url?:@""];
     UIListContentConfiguration *content=same && [old isKindOfClass:UIListContentConfiguration.class]?[old copy]:[UIListContentConfiguration subtitleCellConfiguration];
@@ -858,20 +882,20 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     if(![cell isKindOfClass:SAPOfflineArtworkCell.class])return;
     BOOL selected=rows.count>0 && SAPOfflineLibrarySelection(rows,self.state.selectedURIs,YES).count==rows.count;
     NSString *symbol=nil,*label=nil;UIColor *color=UIColor.secondaryLabelColor;
-    if(self.state.selecting){symbol=selected?@"checkmark.circle.fill":@"circle";label=selected?SAPLocalized(@"selected"):SAPLocalized(@"not_selected");if(selected)color=UIColor.systemGreenColor;}
-    else if(self.level<2){symbol=@"chevron.right";label=SAPLocalized(@"open");}
+    if(self.state.selecting){symbol=selected?@"checkmark.circle.fill":@"circle";label=selected?SAPT(@"Selected"):SAPT(@"Not selected");if(selected)color=UIColor.systemGreenColor;}
+    else if(self.level<2){symbol=@"chevron.right";label=SAPT(@"Open");}
     else {
         NSString *status=[self.state.progressModel stateForTrackURI:rows.firstObject[@"uri"]];
-        if([status isEqual:@"queued"]){symbol=@"clock";label=SAPLocalized(@"queued_for_export");}
-        else if([status isEqual:@"preparing"]){symbol=@"arrow.up.circle";label=SAPLocalized(@"preparing_export");color=UIColor.systemGreenColor;}
-        else if([status isEqual:@"converting"]){symbol=@"arrow.triangle.2.circlepath";label=SAPLocalized(@"converting_to_m4a_3");color=UIColor.systemGreenColor;}
-        else if([status isEqual:@"prepared"]){symbol=@"checkmark.circle";label=SAPLocalized(@"prepared");color=UIColor.systemGreenColor;}
-        else if([status isEqual:@"failed"]){symbol=@"exclamationmark.circle";label=SAPLocalized(@"export_failed");color=UIColor.systemRedColor;}
-        else if([status isEqual:@"cancelled"]){symbol=@"stop.circle";label=SAPLocalized(@"export_cancelled");color=UIColor.systemOrangeColor;}
-        else if([status isEqual:@"not_exported"]){symbol=@"minus.circle";label=SAPLocalized(@"not_exported");}
+        if([status isEqual:@"queued"]){symbol=@"clock";label=SAPT(@"Queued for export");}
+        else if([status isEqual:@"preparing"]){symbol=@"arrow.up.circle";label=SAPT(@"Preparing export");color=UIColor.systemGreenColor;}
+        else if([status isEqual:@"converting"]){symbol=@"arrow.triangle.2.circlepath";label=SAPT(@"Converting to M4A");color=UIColor.systemGreenColor;}
+        else if([status isEqual:@"prepared"]){symbol=@"checkmark.circle";label=SAPT(@"Prepared");color=UIColor.systemGreenColor;}
+        else if([status isEqual:@"failed"]){symbol=@"exclamationmark.circle";label=SAPT(@"Export failed");color=UIColor.systemRedColor;}
+        else if([status isEqual:@"cancelled"]){symbol=@"stop.circle";label=SAPT(@"Export cancelled");color=UIColor.systemOrangeColor;}
+        else if([status isEqual:@"not_exported"]){symbol=@"minus.circle";label=SAPT(@"Not exported");}
     }
     BOOL created=!cell.staticIndicator;
-    if(created)cell.staticIndicator=SAPArtistStateIcon(@"circle",UIColor.secondaryLabelColor,SAPLocalized(@"not_selected"));
+    if(created)cell.staticIndicator=SAPArtistStateIcon(@"circle",UIColor.secondaryLabelColor,SAPT(@"Not selected"));
     if(created||![(label?:@"")isEqual:cell.staticIndicator.accessibilityLabel?:@""]) {
         cell.staticIndicator.image=symbol?[UIImage systemImageNamed:symbol]:nil;cell.staticIndicator.tintColor=color;cell.staticIndicator.accessibilityLabel=label;
         cell.staticIndicator.hidden=symbol==nil;[cell setDownloadIndicator:cell.staticIndicator];cell.accessoryType=UITableViewCellAccessoryNone;
@@ -905,7 +929,7 @@ static NSString *SAPOfflineReleaseKey(NSDictionary *row) {
     if (self.level == 0) { NSDictionary *artist = [self artists][indexPath.row]; next.level = 1; next.pageTitle = artist[@"name"]; next.artistKey = artist[@"key"]; next.scope = artist[@"tracks"]; next.releaseSections = [next buildReleaseSections]; }
     else if (self.level == 1) { NSDictionary *release = self.releaseSections[indexPath.section][@"releases"][indexPath.row]; next.level = 2; next.pageTitle = release[@"name"]; next.releaseKey = release[@"key"]; next.scope = release[@"tracks"]; }
     else return;
-    next.title = next.pageTitle; [self.navigationController pushViewController:next animated:YES];
+    next.title = SAPOfflineShownName(next.pageTitle); [self.navigationController pushViewController:next animated:YES];
 }
 @end
 
@@ -914,6 +938,6 @@ void SAPShowOfflineLibrary(UIViewController *presenter) {
     UINavigationController *navigation=presenter.navigationController;
     if(!navigation || presenter.presentedViewController)return;
     SAPOfflineLibraryState *state=SAPOfflineLibraryState.new;state.navigation=navigation;state.originalToolbarHidden=navigation.toolbarHidden;
-    SAPOfflineLibraryController *root=SAPOfflineLibraryController.new;root.state=state;root.level=0;root.title=SAPLocalized(@"downloaded_tracks");state.root=root;
+    SAPOfflineLibraryController *root=SAPOfflineLibraryController.new;root.state=state;root.level=0;root.title=SAPT(@"Downloaded tracks");state.root=root;
     [navigation pushViewController:root animated:YES];
 }

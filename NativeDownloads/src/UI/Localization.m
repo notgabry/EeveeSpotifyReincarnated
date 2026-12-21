@@ -1,10 +1,14 @@
 #import "Localization.h"
 #import <dlfcn.h>
 
-NSString *SAPLocalized(NSString *key) {
-    // Eevee may load after Pixie, so a missing lookup is asked for again.
+NSString *SAPT(NSString *english) {
     static NSString *(*lookup)(NSString *);
-    if (!lookup) lookup = dlsym(RTLD_DEFAULT, "EeveeLocalizedString");
-    return lookup && key.length ? lookup(key) : key;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lookup = dlsym(RTLD_DEFAULT, "SGL"); });
+    return lookup && english ? lookup(english) : english;
 }
 
+NSString *SAPL(NSString *russian,NSString *english) {
+    (void)russian;
+    return SAPT(english);
+}

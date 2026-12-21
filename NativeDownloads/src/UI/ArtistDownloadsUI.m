@@ -1,4 +1,3 @@
-#import "Localization.h"
 #import "ArtistListAppearance.h"
 #import "ArtistDownloadsUI.h"
 #import "ArtistCatalogAppend.h"
@@ -12,6 +11,8 @@
 #import "Diagnostics.h"
 #import "TrackDownload.h"
 #import "WireProto.h"
+#import "Localization.h"
+#import "PixieFeedback.h"
 #import <UIKit/UIKit.h>
 #import <CoreText/CoreText.h>
 #import <objc/runtime.h>
@@ -39,12 +40,12 @@ static void SAPAfterDialogDismissal(UIAlertController *dialog,dispatch_block_t c
 @property(nonatomic,weak) UIAlertAction *nameConfirmation;
 @property(nonatomic,copy) NSArray *catalogReleases;
 @property(nonatomic,strong) UIBarButtonItem *downloadControl,*stopControl,*continueControl,*cancelControl,*retryControl,*toolbarSpace,*selectControl;
-@property(nonatomic,strong) UILabel *loadingLabel,*footerLabel;
+@property(nonatomic,strong) UILabel *loadingLabel,*footerLabel,*errorLabel;
 @property(nonatomic,strong) UIView *footerContainer,*loadingContainer;
 @property(nonatomic,strong) UIActivityIndicatorView *loadingSpinner;
 @property(nonatomic) BOOL itemsVisible;
 @property(nonatomic) NSUInteger itemObservationGeneration;
-@property(nonatomic,copy) NSString *footerText;
+@property(nonatomic,copy) NSString *footerText,*errorText;
 @property(nonatomic) CGFloat footerWidth;
 @property(nonatomic,strong) NSHashTable<SAPArtistReleaseCell *> *artworkCells;
 @property(nonatomic) NSUInteger loadGeneration,sessionObservationGeneration,loadCompleted,loadTotal;
@@ -57,15 +58,15 @@ static void SAPAfterDialogDismissal(UIAlertController *dialog,dispatch_block_t c
 @implementation SAPArtistDownloadsController
 - (instancetype)init {return [super initWithStyle:UITableViewStyleInsetGrouped];}
 - (void)viewDidLoad {
-    [super viewDidLoad];self.title=self.artistName.length?self.artistName:SAPLocalized(@"artist_downloads");
+    [super viewDidLoad];self.title=self.artistName.length?self.artistName:SAPT(@"Artist downloads");
     self.overrideUserInterfaceStyle=UIUserInterfaceStyleDark;self.tableView.backgroundColor=UIColor.clearColor;
     self.tableView.rowHeight=UITableViewAutomaticDimension;self.tableView.estimatedRowHeight=76;
     if(@available(iOS 16.0,*))self.tableView.selfSizingInvalidation=UITableViewSelfSizingInvalidationEnabled;
     self.tableView.sectionHeaderHeight=UITableViewAutomaticDimension;self.tableView.estimatedSectionHeaderHeight=52;
     self.selectedReleaseURIs=[NSMutableSet set];self.artworkCells=[NSHashTable weakObjectsHashTable];
-    self.downloadControl=[[UIBarButtonItem alloc]initWithTitle:SAPLocalized(@"download_selected_2") style:UIBarButtonItemStylePlain target:self action:@selector(downloadSelected)];
+    self.downloadControl=[[UIBarButtonItem alloc]initWithTitle:SAPT(@"Download selected") menu:[self downloadMenu]];
     __weak typeof(self) weakStopPage=self;
-    self.stopControl=[[UIBarButtonItem alloc]initWithPrimaryAction:[UIAction actionWithTitle:SAPLocalized(@"stop") image:nil identifier:@"pixie.artist.downloads.stop" handler:^(UIAction *action){
+    self.stopControl=[[UIBarButtonItem alloc]initWithPrimaryAction:[UIAction actionWithTitle:SAPT(@"Pause all") image:nil identifier:@"pixie.artist.downloads.stop" handler:^(UIAction *action){
         typeof(self) page=weakStopPage;if(!page)return;
         BOOL senderMatches=action.sender==page.stopControl;
         BOOL visible=page.itemsVisible && page.viewIfLoaded.window!=nil && !page.navigationController.toolbarHidden && [page.toolbarItems containsObject:page.stopControl];
@@ -75,22 +76,23 @@ static void SAPAfterDialogDismissal(UIAlertController *dialog,dispatch_block_t c
         NSArray *scope=page.catalog[@"observation_releases"]?:page.allReleases;
         if(SAPDiagnosticsEnabled())SAP_JOURNAL_ACTION(accepted?@"artist_stop_all":@"artist_stop_all_ignored",@{@"artist_uri":page.artistURI?:@"",@"caller":@"Stop UIBarButtonItem primaryAction handler",@"action_origin":@"bar_button_primary_action",@"requested_reason":@"stop_artist_downloads",@"sender_matches":@(senderMatches),@"visible":@(visible),@"top_controller":@(top),@"presented_modal":@(modal),@"control_enabled":@(page.stopControl.enabled),@"selecting":@(page.selecting),@"release_count":@(scope.count),@"call_stack":NSThread.callStackSymbols});
         if(!accepted)return;
-        SAPStopPlaylistReleaseDownloadsForArtist(page.artistURI,nil);SAPStopArtistDownloadSessionReleasesForArtist(page.artistURI,scope);
-    }]];
-    self.cancelControl=[[UIBarButtonItem alloc]initWithTitle:SAPLocalized(@"cancel") style:UIBarButtonItemStylePlain target:self action:@selector(confirmCancelDownloads)];self.cancelControl.accessibilityLabel=SAPLocalized(@"cancel_downloads_2");
-    self.continueControl=[[UIBarButtonItem alloc]initWithTitle:SAPLocalized(@"continue") style:UIBarButtonItemStylePlain target:self action:@selector(continueDownloads)];
-    self.selectControl=[[UIBarButtonItem alloc]initWithTitle:SAPLocalized(@"select_3") style:UIBarButtonItemStylePlain target:self action:@selector(toggleSelection)];
-    self.retryControl=[[UIBarButtonItem alloc]initWithTitle:SAPLocalized(@"retry") style:UIBarButtonItemStylePlain target:self action:@selector(loadCatalog)];self.toolbarSpace=[UIBarButtonItem flexibleSpaceItem];
+        [page confirmPauseDownloads:scope];
+    }]];self.stopControl.accessibilityLabel=SAPT(@"Pause all downloads");
+    self.cancelControl=[[UIBarButtonItem alloc]initWithTitle:SAPT(@"Cancel all") style:UIBarButtonItemStylePlain target:self action:@selector(confirmCancelDownloads)];self.cancelControl.accessibilityLabel=SAPT(@"Cancel all downloads");
+    self.continueControl=[[UIBarButtonItem alloc]initWithTitle:SAPT(@"Resume") style:UIBarButtonItemStylePlain target:self action:@selector(continueDownloads)];self.continueControl.accessibilityLabel=SAPT(@"Resume paused downloads");
+    self.selectControl=[[UIBarButtonItem alloc]initWithTitle:SAPT(@"Select") style:UIBarButtonItemStylePlain target:self action:@selector(toggleSelection)];
+    self.retryControl=[[UIBarButtonItem alloc]initWithTitle:SAPT(@"Retry") style:UIBarButtonItemStylePlain target:self action:@selector(loadCatalog)];self.toolbarSpace=[UIBarButtonItem flexibleSpaceItem];
     self.loadingLabel=[UILabel new];self.loadingLabel.numberOfLines=0;self.loadingLabel.textAlignment=NSTextAlignmentCenter;self.loadingLabel.textColor=UIColor.secondaryLabelColor;
     self.loadingLabel.font=[UIFont preferredFontForTextStyle:UIFontTextStyleBody];self.loadingLabel.adjustsFontForContentSizeCategory=YES;
     self.loadingContainer=[UIView new];self.loadingSpinner=[[UIActivityIndicatorView alloc]initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];self.loadingSpinner.color=UIColor.whiteColor;self.loadingSpinner.hidesWhenStopped=YES;
     UIStackView *loadingStack=[[UIStackView alloc]initWithArrangedSubviews:@[self.loadingLabel,self.loadingSpinner]];loadingStack.axis=UILayoutConstraintAxisVertical;loadingStack.alignment=UIStackViewAlignmentCenter;loadingStack.spacing=12;loadingStack.translatesAutoresizingMaskIntoConstraints=NO;[self.loadingContainer addSubview:loadingStack];
     [NSLayoutConstraint activateConstraints:@[[loadingStack.centerXAnchor constraintEqualToAnchor:self.loadingContainer.centerXAnchor],[loadingStack.centerYAnchor constraintEqualToAnchor:self.loadingContainer.centerYAnchor],[loadingStack.widthAnchor constraintEqualToAnchor:self.loadingContainer.widthAnchor constant:-48],[self.loadingLabel.widthAnchor constraintEqualToAnchor:loadingStack.widthAnchor]]];
-    self.footerLabel=[UILabel new];self.footerLabel.numberOfLines=0;self.footerLabel.textColor=UIColor.secondaryLabelColor;self.footerLabel.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    self.footerContainer=[UIView new];[self.footerContainer addSubview:self.footerLabel];
+    self.footerLabel=[UILabel new];self.footerLabel.numberOfLines=0;self.footerLabel.textColor=UIColor.secondaryLabelColor;self.footerLabel.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];self.footerLabel.adjustsFontForContentSizeCategory=YES;
+    self.errorLabel=[UILabel new];self.errorLabel.numberOfLines=0;self.errorLabel.textColor=UIColor.systemOrangeColor;self.errorLabel.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];self.errorLabel.adjustsFontForContentSizeCategory=YES;
+    self.footerContainer=[UIView new];[self.footerContainer addSubview:self.errorLabel];[self.footerContainer addSubview:self.footerLabel];
     [self.navigationController setToolbarHidden:NO animated:NO];
     UIBarButtonItem *back=[[UIBarButtonItem alloc]initWithImage:[UIImage systemImageNamed:@"xmark"] style:UIBarButtonItemStylePlain target:self action:@selector(close)];
-    back.tintColor=UIColor.whiteColor;back.accessibilityLabel=SAPLocalized(@"back");self.navigationItem.leftBarButtonItem=back;
+    back.tintColor=UIColor.whiteColor;back.accessibilityLabel=SAPT(@"Close");self.navigationItem.leftBarButtonItem=back;
     __weak typeof(self) weak=self;
     self.foregroundObserver=[NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note){typeof(self) page=weak;if(page.itemsVisible && page.viewIfLoaded.window){[page detachItems];[page attachItems];if(page.sessionObservation)[page.sessionObservation refresh];else[page bindSession];}}];
     [self loadCatalog];
@@ -106,14 +108,14 @@ static void SAPAfterDialogDismissal(UIAlertController *dialog,dispatch_block_t c
         if(!items)return native;NSMutableDictionary *live=[native mutableCopy];
         for(NSString *key in @[@"progress",@"downloaded_tracks",@"total_tracks",@"known_tracks",@"playlist_download",@"playlist_uri",@"playlist_name"])if(items[key])live[key]=items[key];return live;
     }
-    for(NSDictionary *job in [self.playlistSnapshot[@"jobs"]reverseObjectEnumerator])if([job[@"active"]boolValue] && ([job[@"queued"]boolValue] || ![job[@"submitted"]boolValue]) && [job[@"release_uris"]containsObject:uri])return @{@"state":@"partial",@"phase":[job[@"queued"]boolValue]?@"queued":@"preparing",@"active":@YES,@"progress":@0,@"playlist_name":job[@"playlist_name"]?:SAPLocalized(@"playlist_2"),@"playlist_download":@YES,@"download_source":@"playlist"};
+    for(NSDictionary *job in [self.playlistSnapshot[@"jobs"]reverseObjectEnumerator])if([job[@"active"]boolValue] && ([job[@"queued"]boolValue] || ![job[@"submitted"]boolValue]) && [job[@"release_uris"]containsObject:uri])return @{@"state":@"partial",@"phase":[job[@"queued"]boolValue]?@"queued":@"preparing",@"active":@YES,@"progress":@0,@"playlist_name":job[@"playlist_name"]?:SAPT(@"Playlist"),@"playlist_download":@YES,@"download_source":@"playlist"};
     NSMutableDictionary *live=[(items?:native)mutableCopy];
     if([items[@"state"]isEqual:@"downloaded"]){
         // File availability is not the album's native offline registration.
         BOOL known=[native[@"state"]length] && ![native[@"state"]isEqual:@"unknown"];
         live[@"state"]=[items[@"active"]boolValue]?@"partial":known?@"not_downloaded":@"unknown";
         live[@"phase"]=[items[@"active"]boolValue]?@"registering":known?@"unregistered":@"unverified";
-        if([native[@"phase"]isEqual:@"failed"]){live[@"phase"]=@"failed";live[@"error"]=native[@"error"]?:SAPLocalized(@"album_registration_failed");}
+        if([native[@"phase"]isEqual:@"failed"]){live[@"phase"]=@"failed";live[@"error"]=native[@"error"]?:@"Album registration failed.";}
     }
     if([native[@"can_continue"]boolValue] || [native[@"stop_pending"]boolValue]){
         for(NSString *key in @[@"can_continue",@"stop_pending",@"stopped_visual"])if(native[key])live[key]=native[key];
@@ -158,7 +160,7 @@ static void SAPAfterDialogDismissal(UIAlertController *dialog,dispatch_block_t c
     // Retain the visible order. Newly resolved rows append within their
     // category instead of inserting a newer date above an existing row.
     NSMutableArray *merged=[NSMutableArray array];
-    for(NSString *title in @[@"albums",@"eps",@"singles",@"singles_eps",@"compilations",@"appears_on"]){
+    for(NSString *title in @[@"Albums",@"EPs",@"Singles",@"Singles & EPs",@"Compilations",@"Appears on"]){
         NSArray *existing=nil,*incoming=nil;for(NSDictionary *group in old[@"sections"])if([group[@"title"]isEqual:title])existing=group[@"releases"];for(NSDictionary *group in next[@"sections"])if([group[@"title"]isEqual:title])incoming=group[@"releases"];
         NSMutableArray *rows=[NSMutableArray arrayWithArray:existing?:@[]];NSMutableSet *seen=[NSMutableSet set];for(NSDictionary *row in rows)[seen addObject:row[@"uri"]];for(NSDictionary *row in incoming)if(![seen containsObject:row[@"uri"]]){[rows addObject:row];[seen addObject:row[@"uri"]];}
         if(rows.count)[merged addObject:@{@"title":title,@"releases":rows}];
@@ -190,7 +192,7 @@ static void SAPAfterDialogDismissal(UIAlertController *dialog,dispatch_block_t c
     if(self.loading)return;[self detach];self.loading=YES;self.loadError=nil;self.loadProgress=nil;self.loadCompleted=self.loadTotal=0;self.catalog=nil;self.catalogReleases=@[];self.pendingCatalog=nil;[self.selectedReleaseURIs removeAllObjects];
     NSUInteger generation=++self.loadGeneration;[self.tableView reloadData];[self updateControls];__weak typeof(self) weak=self;
     SAP_JOURNAL_ACTION(@"artist_catalog_requested",@{@"artist_uri":self.artistURI?:@""});
-    self.cancelCatalog=SAPFetchArtistMetadataProgressively(self.artistURI,^(NSUInteger completed,NSUInteger total){typeof(self) page=weak;if(!page || generation!=page.loadGeneration)return;page.loadCompleted=completed;page.loadTotal=total;page.loadProgress=total?[NSString stringWithFormat:SAPLocalized(@"reading_release_details"),(unsigned long)completed,(unsigned long)total]:nil;[page updateControls];},^(NSDictionary *catalog){typeof(self) page=weak;if(!page || generation!=page.loadGeneration)return;page.pendingCatalog=catalog;[page applyPendingCatalog];},^(NSDictionary *catalog,NSString *error){typeof(self) page=weak;if(!page || generation!=page.loadGeneration)return;page.cancelCatalog=nil;page.loading=NO;page.loadError=error;page.pendingCatalog=catalog?:@{};[page applyPendingCatalog];[page updateControls];SAP_JOURNAL_ACTION(@"artist_catalog_result",@{@"artist_uri":page.artistURI?:@"",@"release_count":catalog[@"release_count"]?:@0,@"error":error?:@""});});
+    self.cancelCatalog=SAPFetchArtistMetadataProgressively(self.artistURI,^(NSUInteger completed,NSUInteger total){typeof(self) page=weak;if(!page || generation!=page.loadGeneration)return;page.loadCompleted=completed;page.loadTotal=total;page.loadProgress=total?[NSString stringWithFormat:SAPT(@"Loading releases… %lu / %lu"),(unsigned long)completed,(unsigned long)total]:nil;[page updateControls];},^(NSDictionary *catalog){typeof(self) page=weak;if(!page || generation!=page.loadGeneration)return;page.pendingCatalog=catalog;[page applyPendingCatalog];},^(NSDictionary *catalog,NSString *error){typeof(self) page=weak;if(!page || generation!=page.loadGeneration)return;page.cancelCatalog=nil;page.loading=NO;page.loadError=error;page.pendingCatalog=catalog?:@{};[page applyPendingCatalog];[page updateControls];SAP_JOURNAL_ACTION(@"artist_catalog_result",@{@"artist_uri":page.artistURI?:@"",@"release_count":catalog[@"release_count"]?:@0,@"error":error?:@""});});
 }
 - (void)viewWillAppear:(BOOL)animated {[super viewWillAppear:animated];[self updateControls];}
 - (void)viewDidAppear:(BOOL)animated {[super viewDidAppear:animated];self.itemsVisible=YES;[self applyPendingCatalog];[self refreshVisibleStates];[self updateControls];[self attachItems];}
@@ -205,6 +207,7 @@ static void SAPAfterDialogDismissal(UIAlertController *dialog,dispatch_block_t c
     if(!self.selecting)return;self.selecting=NO;[self.selectedReleaseURIs removeAllObjects];[self refreshSelectionViews];
 }
 - (void)viewDidLayoutSubviews {[super viewDidLayoutSubviews];[self updateFooterLayout];}
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {[super traitCollectionDidChange:previous];if(![previous.preferredContentSizeCategory isEqual:self.traitCollection.preferredContentSizeCategory]){self.footerWidth=0;[self updateFooterLayout];}}
 - (void)detachItems {self.itemObservationGeneration++;[self.itemObservation invalidate];self.itemObservation=nil;self.playlistItemSnapshot=nil;}
 - (void)refreshVisibleStates {
     if(self.tableView.isTracking || self.tableView.isDragging || self.tableView.isDecelerating)return;
@@ -227,7 +230,9 @@ static void SAPAfterDialogDismissal(UIAlertController *dialog,dispatch_block_t c
     CGFloat width=MAX(240,self.tableView.bounds.size.width-48);
     if(self.footerWidth==width && self.tableView.tableFooterView==self.footerContainer)return;
     self.footerWidth=width;CGSize size=[self.footerLabel sizeThatFits:CGSizeMake(width,CGFLOAT_MAX)];
-    CGRect frame=CGRectMake(0,0,width+48,size.height+32);self.footerLabel.frame=CGRectMake(24,12,width,size.height);
+    CGFloat errorHeight=self.errorText.length?[self.errorLabel sizeThatFits:CGSizeMake(width,CGFLOAT_MAX)].height:0,gap=errorHeight>0?8:0;
+    self.errorLabel.frame=CGRectMake(24,12,width,errorHeight);
+    CGRect frame=CGRectMake(0,0,width+48,errorHeight+gap+size.height+32);self.footerLabel.frame=CGRectMake(24,12+errorHeight+gap,width,size.height);
     if(!CGRectEqualToRect(self.footerContainer.frame,frame) || self.tableView.tableFooterView!=self.footerContainer){self.footerContainer.frame=frame;self.tableView.tableFooterView=self.footerContainer;}
 }
 - (void)updateControls {
@@ -236,44 +241,49 @@ static void SAPAfterDialogDismissal(UIAlertController *dialog,dispatch_block_t c
     // Older or unavailable producers may omit the summary flag.
     if(!self.sessionSnapshot[@"can_continue"])for(NSDictionary *value in [self.sessionSnapshot[@"album_states"]allValues])if([value[@"can_continue"]boolValue]){resumable=YES;break;}
     if(!self.playlistSnapshot[@"can_continue"])for(NSDictionary *job in self.playlistSnapshot[@"jobs"])if([job[@"can_continue"]boolValue]){resumable=YES;break;}
-    self.selectControl.title=self.selecting?SAPLocalized(@"cancel"):SAPLocalized(@"select_3");self.selectControl.enabled=self.allReleases.count>0;
+    self.selectControl.title=self.selecting?SAPT(@"Cancel"):SAPT(@"Select");self.selectControl.enabled=self.allReleases.count>0;
     BOOL retry=!self.loading && !active && (self.loadError || [self.catalog[@"load_warning"]length]);
     BOOL cancelable=[self.sessionSnapshot[@"can_cancel"]boolValue] || [self.playlistSnapshot[@"can_cancel"]boolValue];
     self.cancelControl.enabled=cancelable;
     NSArray *right=retry?@[self.selectControl,self.retryControl]:@[self.selectControl];if(![self.navigationItem.rightBarButtonItems isEqual:right])self.navigationItem.rightBarButtonItems=right;
-    NSUInteger selected=self.selectedReleaseURIs.count;self.downloadControl.title=[NSString stringWithFormat:SAPLocalized(@"download_selected"),(unsigned long)selected];self.downloadControl.enabled=selected>0;
+    NSUInteger selected=self.selectedReleaseURIs.count;self.downloadControl.title=[NSString stringWithFormat:SAPT(@"Download selected · %lu"),(unsigned long)selected];self.downloadControl.enabled=selected>0;
     NSMutableArray *items=[NSMutableArray array];
     if(self.selecting){if(active)[items addObject:self.stopControl];[items addObjectsFromArray:@[self.toolbarSpace,self.downloadControl]];}
     else {if(cancelable)[items addObject:self.cancelControl];[items addObject:self.toolbarSpace];if(resumable)[items addObject:self.continueControl];if(active)[items addObject:self.stopControl];}
     if(![self.toolbarItems isEqual:items])self.toolbarItems=items;
     if(self.navigationController.topViewController==self)[self.navigationController setToolbarHidden:!active&&!self.selecting&&!resumable&&!cancelable animated:NO];
-    NSString *loading=self.allReleases.count?nil:self.loading?(self.loadProgress?:SAPLocalized(@"loading_releases")):self.loadError?:SAPLocalized(@"spotify_returned_no_music_releases_for");
+    // The raw load error goes to the journal (artist_catalog_result), not the screen.
+    NSString *loadFailed=self.loadError?[NSString stringWithFormat:@"%@\n%@",SAPT(@"Couldn't load this artist's releases."),SAPT(@"Tap Retry to try again.")]:nil;
+    NSString *loading=self.allReleases.count?nil:self.loading?(self.loadProgress?:SAPT(@"Loading releases…")):loadFailed?:SAPT(@"This artist has no releases to download.");
     if(![self.loadingLabel.text isEqual:loading])self.loadingLabel.text=loading;
     if(self.loading && !self.allReleases.count){if(!self.loadingSpinner.isAnimating)[self.loadingSpinner startAnimating];}else if(self.loadingSpinner.isAnimating)[self.loadingSpinner stopAnimating];
     UIView *background=loading?self.loadingContainer:nil;if(self.tableView.backgroundView!=background)self.tableView.backgroundView=background;
-    NSString *text=SAPLocalized(@"tap_a_release_to_download_it");
-    if(self.loading)text=[text stringByAppendingString:SAPLocalized(@"more_releases_are_loading_category_selection")];
-    if([self.sessionSnapshot[@"error"]length])text=[text stringByAppendingFormat:@"\n%@",self.sessionSnapshot[@"error"]];
-    if([self.catalog[@"load_warning"]length])text=[text stringByAppendingFormat:@"\n%@",self.catalog[@"load_warning"]];
-    for(NSDictionary *job in self.playlistSnapshot[@"jobs"])if([job[@"error"]length] || ([job[@"active"]boolValue] && ![job[@"context_state"]count]))text=[text stringByAppendingFormat:@"\n%@",job[@"message"]?:job[@"error"]];
-    if(![self.footerText isEqual:text]) {self.footerText=text;self.footerLabel.text=text;self.footerWidth=0;}
+    NSString *text=[NSString stringWithFormat:@"%@ %@",SAPT(@"Tap a release to download it. Tap it again to pause."),SAPT(@"Use Select to download several releases or add them to a playlist.")];
+    if(self.loading)text=[text stringByAppendingFormat:@" %@",SAPT(@"More releases are still loading.")];
+    // Problems get their own line under the help text, in plain words; the raw text stays in the session state.
+    NSMutableArray *problems=[NSMutableArray array];
+    if([self.sessionSnapshot[@"error"]length])[problems addObject:SAPT(@"Some downloads ran into a problem.")];
+    if([self.catalog[@"load_warning"]length])[problems addObject:[NSString stringWithFormat:@"%@ %@",SAPT(@"Some releases didn't load."),SAPT(@"Tap Retry to load them.")]];
+    for(NSDictionary *job in self.playlistSnapshot[@"jobs"])if([job[@"error"]length]){[problems addObject:SAPT(@"A playlist download didn't finish.")];break;}
+    NSString *errors=[problems componentsJoinedByString:@"\n"];
+    if(![self.footerText isEqual:text] || ![self.errorText isEqual:errors]) {self.footerText=text;self.footerLabel.text=text;self.errorText=errors;self.errorLabel.text=errors;self.footerWidth=0;}
     [self updateLoadingHeader];[self updateFooterLayout];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table {return self.sections.count;}
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {return [self.sections[section][@"releases"]count];}
-- (NSString *)categoryTitleForSection:(NSUInteger)section {NSDictionary *group=self.sections[section];return [NSString stringWithFormat:@"%@ (%lu)",SAPLocalized(group[@"title"]),(unsigned long)[group[@"releases"]count]];}
+- (NSString *)categoryTitleForSection:(NSUInteger)section {NSDictionary *group=self.sections[section];return [NSString stringWithFormat:@"%@ (%lu)",SAPT(group[@"title"]),(unsigned long)[group[@"releases"]count]];}
 - (void)updateLoadingHeader {
     if(!self.sections.count)return;SAPArtistCategoryHeader *header=(id)[self.tableView headerViewForSection:0];if(!header)return;
-    BOOL visible=self.loading && self.allReleases.count>0;header.catalogProgressLabel.hidden=!visible;header.catalogProgressLabel.text=visible?[NSString stringWithFormat:SAPLocalized(@"loading"),(unsigned long)self.loadCompleted,(unsigned long)self.loadTotal]:nil;
+    BOOL visible=self.loading && self.allReleases.count>0;header.catalogProgressLabel.hidden=!visible;header.catalogProgressLabel.text=visible?[NSString stringWithFormat:SAPT(@"Loading %lu/%lu"),(unsigned long)self.loadCompleted,(unsigned long)self.loadTotal]:nil;
 }
 - (void)configureCategoryHeader:(SAPArtistCategoryHeader *)header section:(NSUInteger)section {
     NSDictionary *group=self.sections[section];header.categoryTitle.text=[self categoryTitleForSection:section];
-    BOOL progress=section==0 && self.loading;header.catalogProgressLabel.hidden=!progress;header.catalogProgressLabel.text=progress?[NSString stringWithFormat:SAPLocalized(@"loading"),(unsigned long)self.loadCompleted,(unsigned long)self.loadTotal]:nil;
+    BOOL progress=section==0 && self.loading;header.catalogProgressLabel.hidden=!progress;header.catalogProgressLabel.text=progress?[NSString stringWithFormat:SAPT(@"Loading %lu/%lu"),(unsigned long)self.loadCompleted,(unsigned long)self.loadTotal]:nil;
     UIButton *button=header.selectionButton;button.tag=section;button.hidden=!self.selecting;
     BOOL all=YES,any=NO;for(NSDictionary *release in group[@"releases"]){BOOL selected=[self.selectedReleaseURIs containsObject:release[@"uri"]];all&=selected;any|=selected;}button.selected=all;
-    [button setImage:[UIImage systemImageNamed:any&&!all?@"minus.circle":@"circle" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20.4 weight:UIImageSymbolWeightRegular]] forState:UIControlStateNormal];
-    button.accessibilityLabel=[NSString stringWithFormat:self.loading?SAPLocalized(@"select_loaded"):SAPLocalized(@"select"),SAPLocalized(group[@"title"])];
-    button.accessibilityValue=button.selected?SAPLocalized(@"selected"):SAPLocalized(@"not_selected");
+    [button setImage:[UIImage systemImageNamed:any&&!all?@"minus.circle":@"circle" withConfiguration:[UIImageSymbolConfiguration configurationWithTextStyle:UIFontTextStyleTitle3]] forState:UIControlStateNormal];
+    button.accessibilityLabel=[NSString stringWithFormat:self.loading?SAPT(@"Select loaded %@"):SAPT(@"Select %@"),SAPT(group[@"title"])];
+    button.accessibilityValue=button.selected?SAPT(@"Selected"):SAPT(@"Not selected");
     button.accessibilityTraits=UIAccessibilityTraitButton|(button.selected?UIAccessibilityTraitSelected:0);
     [button removeTarget:self action:@selector(toggleCategory:) forControlEvents:UIControlEventTouchUpInside];
     [button addTarget:self action:@selector(toggleCategory:) forControlEvents:UIControlEventTouchUpInside];
@@ -293,6 +303,11 @@ static void SAPAfterDialogDismissal(UIAlertController *dialog,dispatch_block_t c
 - (void)configureCell:(UITableViewCell *)cell release:(NSDictionary *)release {
     SAPArtistReleaseCell *releaseCell=(id)cell;NSDictionary *renderState=[self stateFor:release[@"uri"]];BOOL renderSelected=[self.selectedReleaseURIs containsObject:release[@"uri"]];
     if([releaseCell.renderedRelease isEqual:release] && [releaseCell.renderedState isEqual:renderState] && releaseCell.renderedSelecting==self.selecting && releaseCell.renderedSelected==renderSelected)return;
+    // A visible row that was downloading and now is done or failed. A pause or cancel leaves neither, so it stays silent.
+    if([releaseCell.renderedRelease[@"uri"]isEqual:release[@"uri"]] && [releaseCell.renderedState[@"active"]boolValue] && ![renderState[@"active"]boolValue]){
+        if([renderState[@"state"]isEqual:@"downloaded"])SAPPlayResultFeedback(NO);
+        else if([renderState[@"phase"]isEqual:@"failed"] || [renderState[@"error"]length])SAPPlayResultFeedback(YES);
+    }
     if(![releaseCell.renderedRelease[@"uri"]isEqual:release[@"uri"]])releaseCell.progressIndicator=nil;
     releaseCell.renderedRelease=release;releaseCell.renderedState=renderState;releaseCell.renderedSelecting=self.selecting;releaseCell.renderedSelected=renderSelected;
     if(!cell)return;
@@ -314,31 +329,32 @@ static void SAPAfterDialogDismissal(UIAlertController *dialog,dispatch_block_t c
     NSString *subtitle=[release[@"year"]integerValue]?[NSString stringWithFormat:@"%@ · %@",release[@"year"],category]:category;
     NSDictionary *state=renderState;NSString *kind=state[@"state"];
     BOOL selected=[self.selectedReleaseURIs containsObject:release[@"uri"]];
-    UIView *indicator=self.selecting?SAPArtistStateIcon(selected?@"checkmark.circle.fill":@"circle",selected?UIColor.systemGreenColor:UIColor.secondaryLabelColor,selected?SAPLocalized(@"selected"):SAPLocalized(@"not_selected")):[(SAPArtistReleaseCell *)cell indicatorForState:state];
+    UIView *indicator=self.selecting?SAPArtistStateIcon(selected?@"checkmark.circle.fill":@"circle",selected?UIColor.systemGreenColor:UIColor.secondaryLabelColor,selected?SAPT(@"Selected"):SAPT(@"Not selected")):[(SAPArtistReleaseCell *)cell indicatorForState:state];
     cell.accessibilityTraits=UIAccessibilityTraitButton|(self.selecting&&selected?UIAccessibilityTraitSelected:0);
     NSString *phase=state[@"phase"];
-    if([kind isEqual:@"downloaded"]) {subtitle=[subtitle stringByAppendingString:SAPLocalized(@"downloaded")];}
-    else if([state[@"can_continue"]boolValue])subtitle=[subtitle stringByAppendingString:SAPLocalized(@"stopped")];
-    else if([phase isEqual:@"failed"]){}
-    else if([phase isEqual:@"unverified"])subtitle=[subtitle stringByAppendingString:SAPLocalized(@"checking_album_offline_status")];
-    else if([phase isEqual:@"unregistered"])subtitle=[subtitle stringByAppendingString:SAPLocalized(@"tracks_available_album_not_downloaded")];
-    else if([phase isEqual:@"registering"])subtitle=[subtitle stringByAppendingString:SAPLocalized(@"registering_album_for_offline")];
-    else if([phase isEqual:@"stopping"] || [state[@"stopping"]boolValue])subtitle=[subtitle stringByAppendingString:SAPLocalized(@"stopping_2")];
-    else if([phase isEqual:@"queued"])subtitle=[subtitle stringByAppendingString:SAPLocalized(@"queued")];
-    else if([phase isEqual:@"preparing"])subtitle=[subtitle stringByAppendingString:SAPLocalized(@"preparing")];
-    else if([phase isEqual:@"waiting"])subtitle=[subtitle stringByAppendingString:SAPLocalized(@"waiting_for_spotify")];
+    NSString *status=nil;
+    if([kind isEqual:@"downloaded"])status=SAPT(@"Downloaded");
+    else if([state[@"can_continue"]boolValue])status=SAPT(@"Paused");
+    else if([phase isEqual:@"failed"])status=nil;
+    else if([phase isEqual:@"unverified"])status=SAPT(@"Checking…");
+    else if([phase isEqual:@"unregistered"])status=SAPT(@"Tracks saved, album not downloaded");
+    else if([phase isEqual:@"registering"])status=SAPT(@"Finishing download…");
+    else if([phase isEqual:@"stopping"] || [state[@"stopping"]boolValue])status=SAPT(@"Pausing…");
+    else if([phase isEqual:@"queued"])status=SAPT(@"Queued");
+    else if([phase isEqual:@"preparing"])status=SAPT(@"Preparing…");
+    else if([phase isEqual:@"waiting"])status=SAPT(@"Waiting for Spotify…");
     else if([kind isEqual:@"partial"]) {
         NSUInteger done=[state[@"downloaded_tracks"]unsignedIntegerValue],total=[state[@"total_tracks"]unsignedIntegerValue];
-        if([phase isEqual:@"downloading"] || (!phase.length && [state[@"active"]boolValue])) {
-            NSString *progress=total?[SAPArtistTrackCounter(done,total) stringByAppendingString:SAPLocalized(@"downloading_3")]:SAPLocalized(@"downloading");
-            subtitle=[subtitle stringByAppendingFormat:@" · %@",progress];
-        } else {
-            NSString *progress=total?[SAPArtistTrackCounter(done,total) stringByAppendingString:SAPLocalized(@"partially_downloaded_2")]:SAPLocalized(@"partially_downloaded");
-            subtitle=[subtitle stringByAppendingFormat:@" · %@",progress];
-        }
-    } else if([phase isEqual:@"downloading"] || (!phase.length && [state[@"active"]boolValue]))subtitle=[subtitle stringByAppendingString:SAPLocalized(@"downloading_3")];
-    if([state[@"playlist_download"]boolValue])subtitle=[subtitle stringByAppendingFormat:SAPLocalized(@"in"),state[@"playlist_name"]?:@"playlist"];
-    if([state[@"error"]length])subtitle=[subtitle stringByAppendingFormat:@" · %@",state[@"error"]];
+        NSString *word=([phase isEqual:@"downloading"] || (!phase.length && [state[@"active"]boolValue]))?SAPT(@"Downloading…"):SAPT(@"Partially downloaded");
+        status=total?[NSString stringWithFormat:@"%@ · %@",SAPArtistTrackCounter(done,total),word]:word;
+    } else if([phase isEqual:@"downloading"] || (!phase.length && [state[@"active"]boolValue]))status=SAPT(@"Downloading…");
+    if(status)subtitle=[subtitle stringByAppendingFormat:@" · %@",status];
+    if([state[@"playlist_download"]boolValue])subtitle=[subtitle stringByAppendingFormat:@" · %@",[NSString stringWithFormat:SAPT(@"In %@"),state[@"playlist_name"]?:SAPT(@"playlist")]];
+    // The raw error stays in the state (and the journal); the row says only that it failed.
+    if(![kind isEqual:@"downloaded"] && ([phase isEqual:@"failed"] || [state[@"error"]length])){
+        subtitle=[subtitle stringByAppendingFormat:@" · %@",SAPT(@"Download failed.")];
+        if(![state[@"active"]boolValue])subtitle=[subtitle stringByAppendingFormat:@" %@",SAPT(@"Tap to try again.")];
+    }
     if(!reuseContent || ![old.secondaryText isEqual:subtitle]){content.secondaryText=subtitle;cell.contentConfiguration=content;}
     cell.accessoryType=UITableViewCellAccessoryNone;
     SAPApplyArtistListRowBackground(cell);
@@ -367,57 +383,72 @@ static void SAPAfterDialogDismissal(UIAlertController *dialog,dispatch_block_t c
     if(!releases.count)return;NSMutableArray *pending=[NSMutableArray array];for(NSDictionary *release in releases){NSString *uri=release[@"uri"];BOOL downloaded=[[self stateFor:uri][@"state"]isEqual:@"downloaded"];if(!downloaded){NSMutableDictionary *owned=[release mutableCopy];owned[@"artist_uri"]=self.artistURI;[pending addObject:owned];}}
     SAP_JOURNAL_ACTION(@"artist_separate_selection_filtered",@{@"selected":@(releases.count),@"already_downloaded":@(releases.count-pending.count),@"remaining":@(pending.count)});
     if(!pending.count){[self finishSelection];[self updateControls];return;}NSString *error=nil;if(SAPAppendArtistDownloadSessionReleases(pending,&error)){[self finishSelection];[self updateControls];return;}
-    UIAlertController *alert=[UIAlertController alertControllerWithTitle:SAPLocalized(@"could_not_start_download") message:error preferredStyle:UIAlertControllerStyleAlert];[alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"ok") style:UIAlertActionStyleCancel handler:nil]];[self presentViewController:alert animated:YES completion:nil];
+    SAP_JOURNAL_ACTION(@"artist_separate_start_failed",@{@"error":error?:@""});
+    SAPShowBanner([NSString stringWithFormat:@"%@ %@",SAPT(@"Couldn't start the download."),SAPT(@"Try again in a moment.")],YES);
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];__weak typeof(self) weakPage=self;dispatch_async(dispatch_get_main_queue(),^{[weakPage applyPendingCatalog];});NSDictionary *release=self.sections[path.section][@"releases"][path.row];NSDictionary *state=[self stateFor:release[@"uri"]];
     if(self.selecting){NSString *uri=release[@"uri"];if([self.selectedReleaseURIs containsObject:uri])[self.selectedReleaseURIs removeObject:uri];else[self.selectedReleaseURIs addObject:uri];[self refreshSelectionViews];return;}
     if([state[@"stopping"]boolValue] || [state[@"state"]isEqual:@"downloaded"])return;
     if([state[@"active"]boolValue] && [state[@"playlist_download"]boolValue]){
-        UIAlertController *alert=[UIAlertController alertControllerWithTitle:SAPLocalized(@"stop_playlist_download") message:[NSString stringWithFormat:SAPLocalized(@"this_release_is_downloading_through_other"),state[@"playlist_name"]?:SAPLocalized(@"playlist_2")] preferredStyle:UIAlertControllerStyleAlert];[alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"cancel") style:UIAlertActionStyleCancel handler:nil]];[alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"stop") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action){if(SAPDiagnosticsEnabled())SAP_JOURNAL_ACTION(@"artist_playlist_row_stop",@{@"artist_uri":self.artistURI?:@"",@"release_uri":release[@"uri"]?:@"",@"caller":@"tableView:didSelectRowAtIndexPath:/Stop UIAlertAction handler",@"action_origin":@"alert_action_handler",@"requested_reason":@"stop_artist_playlist_tasks_containing_release",@"call_stack":NSThread.callStackSymbols});SAPStopPlaylistReleaseDownloadsForArtist(self.artistURI,@[release]);}]];[self presentViewController:alert animated:YES completion:nil];return;
+        UIAlertController *alert=[UIAlertController alertControllerWithTitle:SAPT(@"Pause the playlist download?") message:[NSString stringWithFormat:SAPT(@"This release downloads as part of \"%@\". The other releases in that playlist pause too."),state[@"playlist_name"]?:SAPT(@"Playlist")] preferredStyle:UIAlertControllerStyleAlert];[alert addAction:[UIAlertAction actionWithTitle:SAPT(@"Keep downloading") style:UIAlertActionStyleCancel handler:nil]];[alert addAction:[UIAlertAction actionWithTitle:SAPT(@"Pause") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){if(SAPDiagnosticsEnabled())SAP_JOURNAL_ACTION(@"artist_playlist_row_stop",@{@"artist_uri":self.artistURI?:@"",@"release_uri":release[@"uri"]?:@"",@"caller":@"tableView:didSelectRowAtIndexPath:/Stop UIAlertAction handler",@"action_origin":@"alert_action_handler",@"requested_reason":@"stop_artist_playlist_tasks_containing_release",@"call_stack":NSThread.callStackSymbols});SAPStopPlaylistReleaseDownloadsForArtist(self.artistURI,@[release]);}]];[self presentViewController:alert animated:YES completion:nil];return;
     }
     if([state[@"active"]boolValue])SAPStopArtistDownloadSessionRelease(release[@"uri"]);else[self startReleases:@[release]];
 }
 - (void)continueDownloads {
     NSArray *scope=self.catalog[@"observation_releases"]?:self.allReleases;NSString *error=nil;
     if(!SAPContinueArtistDownloads(self.artistURI,scope,&error) || !SAPContinuePlaylistReleaseDownloadsForArtist(self.artistURI,scope,&error)){
-        UIAlertController *alert=[UIAlertController alertControllerWithTitle:SAPLocalized(@"could_not_continue") message:error?:SAPLocalized(@"spotify_has_not_confirmed_that_the") preferredStyle:UIAlertControllerStyleAlert];[alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"ok") style:UIAlertActionStyleDefault handler:nil]];[self presentViewController:alert animated:YES completion:nil];
+        SAP_JOURNAL_ACTION(@"artist_continue_failed",@{@"artist_uri":self.artistURI?:@"",@"error":error?:@""});
+        SAPShowBanner([NSString stringWithFormat:@"%@ %@",SAPT(@"Couldn't resume yet."),SAPT(@"Try again in a moment.")],YES);
     }
     [self updateControls];
 }
 - (void)confirmCancelDownloads {
-    UIAlertController *alert=[UIAlertController alertControllerWithTitle:SAPLocalized(@"cancel_downloads") message:SAPLocalized(@"cancel_all_unfinished_downloads_for_this") preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"keep_downloading") style:UIAlertActionStyleCancel handler:nil]];__weak typeof(self) weak=self;
-    [alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"cancel_downloads_2") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action){typeof(self) page=weak;if(!page)return;SAPCancelPlaylistReleaseDownloadsForArtist(page.artistURI);SAPCancelArtistDownloadSession(page.artistURI);[page requestStateRefresh];}]];
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:SAPT(@"Cancel all downloads?") message:[NSString stringWithFormat:@"%@ %@",SAPT(@"Unfinished downloads for this artist stop."),SAPT(@"To get them later, you start them again.")] preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:SAPT(@"Keep downloading") style:UIAlertActionStyleCancel handler:nil]];__weak typeof(self) weak=self;
+    [alert addAction:[UIAlertAction actionWithTitle:SAPT(@"Cancel downloads") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action){typeof(self) page=weak;if(!page)return;SAPCancelPlaylistReleaseDownloadsForArtist(page.artistURI);SAPCancelArtistDownloadSession(page.artistURI);[page requestStateRefresh];}]];
     [self presentViewController:alert animated:YES completion:nil];
 }
-- (void)showError:(NSString *)error {UIAlertController *alert=[UIAlertController alertControllerWithTitle:SAPLocalized(@"could_not_start_playlist_download") message:error preferredStyle:UIAlertControllerStyleAlert];[alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"ok") style:UIAlertActionStyleCancel handler:nil]];[self presentViewController:alert animated:YES completion:nil];}
+// Pause keeps what is done and Resume picks it up; Cancel (above) ends the unfinished work. Both ask first.
+- (void)confirmPauseDownloads:(NSArray *)scope {
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:SAPT(@"Pause all downloads?") message:SAPT(@"You can resume them later.") preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:SAPT(@"Keep downloading") style:UIAlertActionStyleCancel handler:nil]];__weak typeof(self) weak=self;
+    [alert addAction:[UIAlertAction actionWithTitle:SAPT(@"Pause") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){typeof(self) page=weak;if(!page)return;SAPStopPlaylistReleaseDownloadsForArtist(page.artistURI,nil);SAPStopArtistDownloadSessionReleasesForArtist(page.artistURI,scope);[page requestStateRefresh];}]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)showError:(NSString *)error {SAP_JOURNAL_ACTION(@"artist_playlist_start_failed",@{@"artist_uri":self.artistURI?:@"",@"error":error?:@""});SAPShowBanner([NSString stringWithFormat:@"%@ %@",SAPT(@"Couldn't start the playlist download."),SAPT(@"Try again in a moment.")],YES);}
 - (void)startPlaylist:(NSArray *)releases uri:(NSString *)uri name:(NSString *)name {
     NSString *error=nil;if(!SAPStartPlaylistReleaseDownloadForArtist(self.artistURI,releases,uri,name,&error)){[self showError:error];return;}
     [self finishSelection];[self updateControls];[self attachItems];
 }
 - (void)playlistNameChanged:(UITextField *)field {NSString *name=[field.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];self.nameConfirmation.enabled=name.length>0 && name.length<=200;}
 - (void)newPlaylist:(NSArray *)releases {
-    UIAlertController *alert=[UIAlertController alertControllerWithTitle:SAPLocalized(@"new_playlist") message:[NSString stringWithFormat:SAPLocalized(@"save_selected_releases_to_your_library"),(unsigned long)releases.count] preferredStyle:UIAlertControllerStyleAlert];
-    __weak typeof(self) weak=self;[alert addTextFieldWithConfigurationHandler:^(UITextField *field){field.placeholder=SAPLocalized(@"playlist_name");field.autocapitalizationType=UITextAutocapitalizationTypeSentences;[field addTarget:weak action:@selector(playlistNameChanged:) forControlEvents:UIControlEventEditingChanged];}];
-    __weak UIAlertController *weakAlert=alert;[alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"cancel") style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *action){[weak afterDialog:weakAlert perform:nil];}]];
-    UIAlertAction *confirm=[UIAlertAction actionWithTitle:SAPLocalized(@"create_and_download") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){NSString *name=[weakAlert.textFields.firstObject.text copy];[weak afterDialog:weakAlert perform:^{[weak startPlaylist:releases uri:nil name:name];}];}];confirm.enabled=NO;self.nameConfirmation=confirm;[alert addAction:confirm];[self presentViewController:alert animated:YES completion:nil];
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:SAPT(@"New playlist") message:[NSString stringWithFormat:@"%@ %@",[NSString stringWithFormat:SAPT(@"The %lu selected releases are saved to Your Library and added to a new playlist in release order."),(unsigned long)releases.count],SAPT(@"Then the playlist downloads.")] preferredStyle:UIAlertControllerStyleAlert];
+    // Start from the artist's name, so one tap is enough.
+    NSString *suggested=self.artistName.length<=200?self.artistName:nil;
+    __weak typeof(self) weak=self;[alert addTextFieldWithConfigurationHandler:^(UITextField *field){field.placeholder=SAPT(@"Playlist name");field.text=suggested;field.clearButtonMode=UITextFieldViewModeWhileEditing;field.autocapitalizationType=UITextAutocapitalizationTypeSentences;[field addTarget:weak action:@selector(playlistNameChanged:) forControlEvents:UIControlEventEditingChanged];}];
+    __weak UIAlertController *weakAlert=alert;[alert addAction:[UIAlertAction actionWithTitle:SAPT(@"Cancel") style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *action){[weak afterDialog:weakAlert perform:nil];}]];
+    UIAlertAction *confirm=[UIAlertAction actionWithTitle:SAPT(@"Create and download") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){NSString *name=[weakAlert.textFields.firstObject.text copy];[weak afterDialog:weakAlert perform:^{[weak startPlaylist:releases uri:nil name:name];}];}];confirm.enabled=[suggested stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length>0;self.nameConfirmation=confirm;[alert addAction:confirm];alert.preferredAction=confirm;[self presentViewController:alert animated:YES completion:nil];
 }
 - (void)existingPlaylist:(NSArray *)releases {
     SAPPlaylistPickerController *picker=[SAPPlaylistPickerController new];__weak typeof(self) weak=self;
-    picker.onChoose=^(NSDictionary *playlist,UIViewController *presenter){
-        UIAlertController *alert=[UIAlertController alertControllerWithTitle:SAPLocalized(@"add_and_download") message:[NSString stringWithFormat:SAPLocalized(@"add_selected_releases_to_and_download"),(unsigned long)releases.count,playlist[@"name"]] preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"cancel") style:UIAlertActionStyleCancel handler:nil]];
-        __weak UIAlertController *weakAlert=alert;[alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"add_and_download_2") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){typeof(self) page=weak;if(!page)return;SAPAfterDialogDismissal(weakAlert,^{typeof(self) current=weak;if(!current)return;UINavigationController *navigation=current.navigationController;[navigation popToViewController:current animated:YES];dispatch_block_t start=^{if(navigation.topViewController==current && !SAPArtistDownloadsIsDismissing(navigation))[current startPlaylist:releases uri:playlist[@"uri"] name:playlist[@"name"]];};if(navigation.transitionCoordinator)[navigation.transitionCoordinator animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> context){start();}];else start();});}]];[presenter presentViewController:alert animated:YES completion:nil];
+    picker.releaseCount=releases.count;
+    // Picking a playlist is the confirmation: go back to the list and start.
+    picker.onChoose=^(NSDictionary *playlist,__unused UIViewController *presenter){
+        typeof(self) current=weak;if(!current)return;UINavigationController *navigation=current.navigationController;[navigation popToViewController:current animated:YES];
+        dispatch_block_t start=^{if(navigation.topViewController==current && !SAPArtistDownloadsIsDismissing(navigation))[current startPlaylist:releases uri:playlist[@"uri"] name:playlist[@"name"]];};
+        if(navigation.transitionCoordinator)[navigation.transitionCoordinator animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> context){start();}];else start();
     };[self.navigationController pushViewController:picker animated:YES];
 }
-- (void)downloadSelected {
-    NSArray *releases=self.selectedReleases;if(!releases.count)return;__weak typeof(self) weak=self;
-    UIAlertController *menu=[UIAlertController alertControllerWithTitle:SAPLocalized(@"download_selected_2") message:[NSString stringWithFormat:SAPLocalized(@"releases_selected"),(unsigned long)releases.count] preferredStyle:UIAlertControllerStyleActionSheet];
-    __weak UIAlertController *weakMenu=menu;[menu addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"download_separately") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){[weak afterDialog:weakMenu perform:^{[weak startReleases:releases];}];}]];
-    [menu addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"new_playlist") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){[weak afterDialog:weakMenu perform:^{[weak newPlaylist:releases];}];}]];
-    [menu addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"existing_playlist") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){[weak afterDialog:weakMenu perform:^{[weak existingPlaylist:releases];}];}]];
-    [menu addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"cancel") style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *action){[weak afterDialog:weakMenu perform:nil];}]];menu.popoverPresentationController.barButtonItem=self.downloadControl;[self presentViewController:menu animated:YES completion:nil];
+// Where the selected releases go. Each item reads the selection when it is chosen.
+- (UIMenu *)downloadMenu {
+    __weak typeof(self) weak=self;
+    void (^run)(void (^)(SAPArtistDownloadsController *,NSArray *))=^(void (^step)(SAPArtistDownloadsController *,NSArray *)){typeof(self) page=weak;NSArray *releases=page.selectedReleases;if(!releases.count)return;[page applyPendingCatalog];step(page,releases);};
+    UIAction *separate=[UIAction actionWithTitle:SAPT(@"Download separately") image:[UIImage systemImageNamed:@"arrow.down.circle"] identifier:@"pixie.artist.downloads.separately" handler:^(__unused UIAction *action){run(^(SAPArtistDownloadsController *page,NSArray *releases){[page startReleases:releases];});}];
+    UIAction *created=[UIAction actionWithTitle:SAPT(@"Add to new playlist") image:[UIImage systemImageNamed:@"plus.square.on.square"] identifier:@"pixie.artist.downloads.new_playlist" handler:^(__unused UIAction *action){run(^(SAPArtistDownloadsController *page,NSArray *releases){[page newPlaylist:releases];});}];
+    UIAction *existing=[UIAction actionWithTitle:SAPT(@"Add to a playlist…") image:[UIImage systemImageNamed:@"music.note.list"] identifier:@"pixie.artist.downloads.existing_playlist" handler:^(__unused UIAction *action){run(^(SAPArtistDownloadsController *page,NSArray *releases){[page existingPlaylist:releases];});}];
+    created.subtitle=existing.subtitle=SAPT(@"The playlist downloads too.");
+    return [UIMenu menuWithTitle:@"" children:@[separate,[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[created,existing]]]];
 }
 @end
 @interface SAPArtistDownloadsSheetController : UIViewController
