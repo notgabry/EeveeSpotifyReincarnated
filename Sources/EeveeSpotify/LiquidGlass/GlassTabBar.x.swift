@@ -165,7 +165,13 @@ enum GlassTabBar {
         applyTint(bar)
 
         let frame = barFrame(in: stock)
-        if bar.frame != frame { bar.frame = frame }
+        if bar.frame != frame {
+            let liftChanged = bar.frame.height != frame.height
+            bar.frame = frame
+            // A banner appearing or going away changes how far the bar grew; the mini player
+            // follows it now instead of waiting for its own next layout pass.
+            if liftChanged { GlassNowPlayingBar.refreshLift() }
+        }
         if stock.subviews.last !== bar { stock.bringSubviewToFront(bar) }
     }
 
@@ -279,20 +285,35 @@ enum GlassTabBar {
     // shrink the strip (offline/data-saver) cannot cover the labels.
     private static let minimumBarHeight: CGFloat = 62
 
+    // UITabBar lays its items out in its height minus the bottom safe area. On iPhone that is
+    // 83 - 34 = 49pt. When Spotify shows its "Offline" / "Slow connection" banner it shrinks the
+    // strip or pushes the bottom safe area up by the banner's height, and the glass bar was left
+    // with ~30pt: a squashed capsule with the labels cut off. Keep at least this much room for the
+    // items above the safe area, growing upward like the iPad floor above.
+    private static let minimumContentHeight: CGFloat = 49
+
     // How much taller the glass bar had to grow than Spotify's current strip, so the now-playing
     // bar can move up by the same amount and keep its usual gap above the tab bar.
     static var extraHeight: CGFloat {
-        guard let stock else { return 0 }
-        let bounds = stock.bounds
-        guard bounds.height > 0, bounds.height < minimumBarHeight else { return 0 }
-        return minimumBarHeight - bounds.height
+        guard let stock, stock.bounds.height > 0 else { return 0 }
+        return max(0, barFrame(in: stock).height - stock.bounds.height)
     }
 
     private static func barFrame(in stock: UIView) -> CGRect {
         let bounds = stock.bounds
-        guard bounds.height > 0, bounds.height < minimumBarHeight else { return bounds }
-        return CGRect(x: bounds.minX, y: bounds.maxY - minimumBarHeight,
-                      width: bounds.width, height: minimumBarHeight)
+        guard bounds.height > 0 else { return bounds }
+        var height = bounds.height
+        if height < minimumBarHeight {
+            // iPad: Spotify's short full-width strip.
+            height = minimumBarHeight
+        } else {
+            let safeBottom = min(max(0, stock.safeAreaInsets.bottom), bounds.height)
+            if height - safeBottom < minimumContentHeight {
+                height = minimumContentHeight + safeBottom
+            }
+        }
+        guard height != bounds.height else { return bounds }
+        return CGRect(x: bounds.minX, y: bounds.maxY - height, width: bounds.width, height: height)
     }
 
     private static func systemBar(on stock: UIView) -> GlassSystemTabBar {
