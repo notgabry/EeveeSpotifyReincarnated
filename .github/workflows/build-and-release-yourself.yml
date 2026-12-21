@@ -133,8 +133,16 @@ jobs:
             rm -rf Payload/Spotify.app/Watch
           fi
           
+          # zip only adds/updates entries of an existing archive and never drops the
+          # ones deleted above, so the Watch app survived. Rebuild the IPA from scratch.
+          rm -f "$(basename "$OUT_IPA")"
           zip -qry "$(basename "$OUT_IPA")" Payload
           rm -rf Payload
+
+      - name: Stage alternate app icons
+        run: |
+          chmod +x Tools/alt-icons.sh
+          Tools/alt-icons.sh "$OUT_IPA"
 
       - name: Create Patched Duplicate & LC-inject zxPluginsInject
         run: |
@@ -142,12 +150,19 @@ jobs:
           cp "$OUT_IPA" "$PATCHED_OUT"
           ipapatch --input "$PATCHED_OUT" --inplace --noconfirm \
                    --dylib packages/zxPluginsInject.dylib
-          echo "PATCHED_IPA=$PATCHED_OUT" >> $GITHUB_ENV
+          echo "PATCHED_OUT=$PATCHED_OUT" >> $GITHUB_ENV
 
-      - name: Stage alternate app icons
+      - name: Verify no Watch app is left
         run: |
-          chmod +x Tools/alt-icons.sh
-          Tools/alt-icons.sh "$OUT_IPA"
+          # A Watch app keeps WKCompanionAppBundleIdentifier=com.spotify.client, which
+          # SideStore/LiveContainer installs reject once the bundle id is changed.
+          for IPA_PATH in "$OUT_IPA" "$PATCHED_OUT"; do
+            LISTING="$(unzip -l "$IPA_PATH")"
+            if grep -Eq 'Payload/Spotify\.app/(Watch/|com\.apple\.WatchPlaceholder/)' <<<"$LISTING"; then
+              echo "::error::Watch app still present in $(basename "$IPA_PATH")"; exit 1
+            fi
+            echo "OK: no Watch app in $(basename "$IPA_PATH")"
+          done
 
       - name: Upload IPA artifact
         if: ${{ inputs.upload_method == 'artifacts' || inputs.upload_method == 'both' }}
